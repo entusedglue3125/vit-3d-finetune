@@ -1,0 +1,49 @@
+# Default configuration for ViT 3D / Monocular Depth Fine-Tuning
+
+experiment_name: "dinov2_replica_depth_lora"
+seed: 42
+output_dir: "checkpoints/dinov2_replica_depth_lora"
+log_dir: "runs/dinov2_replica_depth_lora"
+
+# 1. Task & Model
+task: "depth"  # "depth" (DPT-style dense head) | "pose" (MLP head)
+model:
+  backbone: "facebook/dinov2-base"
+  image_size: 224  # multiple of 14 for DINOv2 (e.g. 224, 336, 518)
+  mode: "lora"     # "lora" | "full" | "linear_probe"
+  gradient_checkpointing: true
+  head:
+    features: 128
+    min_depth: 0.1
+    max_depth: 10.0
+  lora:
+    r: 8
+    lora_alpha: 16
+    lora_dropout: 0.05
+    target_modules: ["query", "value"]  # DINOv2 attention projections; also supports q_proj/v_proj/qkv
+
+# 2. Dataset
+dataset:
+  name: "replica"  # "replica" | "scannetpp"
+  root: "data/Replica"
+  train_scenes: ["room0", "room1"]
+  val_scenes: ["office0"]
+  depth_scale: 6553.5  # Replica PNG depth scale (raw / 6553.5 -> meters)
+  min_depth: 0.1
+  max_depth: 10.0
+  num_workers: 2
+  pin_memory: true
+
+# 3. Training & Memory Constraints (8 GB VRAM / 16 GB RAM)
+training:
+  epochs: 20
+  batch_size: 4
+  grad_accum_steps: 8  # effective batch size = 4 * 8 = 32
+  precision: "bf16"    # "bf16" | "fp16" | "fp32"
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.1
+  max_grad_norm: 1.0
+  val_every_epochs: 1
+  save_every_epochs: 5
+  resume_from: null

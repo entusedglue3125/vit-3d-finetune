@@ -1,0 +1,252 @@
+from abc import ABC, abstractmethod
+from glob import glob
+import json
+import os
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+from PIL import Image
+import torch
+from torch.utils.data import Dataset
+import torchvision.transforms.functional as TF
+from transformers import AutoImageProcessor
+
+
+def _load_image_norm_params(backbone: str) -> Tuple[List[float], List[float]]:
+    """Load mean/std from the backbone's Hugging Face image processor with safe fallback."""
+    try:
+        proc = AutoImageProcessor.from_pretrained(backbone)
+        return list(proc.image_mean), list(proc.image_std)
+    except Exception:
+        return [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+
+
+class BaseRGBDDataset(Dataset, ABC):
+    """Abstract lazy-loading RGB-D + Pose dataset for ViT fine-tuning."""
+
+    def __init__(
+        self,
+        root: str,
+        scenes: Sequence[str],
+        backbone: str,
+        image_size: int = 224,
+        depth_scale: float = 6553.5,
+        min_depth: float = 0.1,
+        max_depth: float = 10.0,
+        augment: bool = False,
+    ) -> None:
+        super().__init__()
+        self.root = root
+        self.scenes = list(scenes)
+        self.image_size = int(image_size)
+        self.depth_scale = float(depth_scale)
+        self.min_depth = float(min_depth)
+        self.max_depth = float(max_depth)
+        self.augment = augment
+        self.mean, self.std = _load_image_norm_params(backbone)
+        self.samples: List[Dict[str, Any]] = self._discover_samples()
+        if not self.samples:
+            raise FileNotFoundError(
+                f"No samples found for scenes={self.scenes} under root={self.root!r}"
+            )
+
+    @abstractmethod
+    def _discover_samples(self) -> List[Dict[str, Any]]:
+        """Return lightweight sample metadata dicts (paths/indices only, no images in RAM)."""
+
+    @abstractmethod
+    def _load_frame(self, sample: Dict[str, Any]) -> Tuple[Image.Image, np.ndarray, np.ndarray]:
+        """Lazily read (rgb_pil, depth_meters_hw, pose_4x4) for a single sample."""
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        sample = self.samples[idx]
+        rgb_pil, depth_m, pose = self._load_frame(sample)
+
+        # Center-crop to square then resize to (image_size, image_size)
+        w, h = rgb_pil.size
+        crop_side = min(w, h)
+        left = (w - crop_side) // 2
+        top = (h - crop_side) // 2
+
+        rgb_crop = rgb_pil.crop((left, top, left + crop_side, top + crop_side))
+        rgb_resized = rgb_crop.resize((self.image_size, self.image_size), Image.Resampling.BILINEAR)
+
+        depth_crop = depth_m[top : top + crop_side, left : left + crop_side]
+        depth_resized = cv2.resize(
+            depth_crop, (self.image_size, self.image_size), interpolation=cv2.INTER_NEAREST
+        )
+
+        # Optional horizontal flip augmentation
+        if self.augment and np.random.rand() < 0.5:
+            rgb_resized = TF.hflip(rgb_resized)
+            depth_resized = np.ascontiguousarray(depth_resized[:, ::-1])
+
+        img_tensor = TF.to_tensor(rgb_resized)  # [3, H, W] in [0, 1]
+        img_tensor = TF.normalize(img_tensor, mean=self.mean, std=self.std)
+
+        depth_tensor = torch.from_numpy(depth_resized).float().unsqueeze(0)  # [1, H, W]
+        valid_mask = (
+            torch.isfinite(depth_tensor)
+            & (depth_tensor >= self.min_depth)
+            & (depth_tensor <= self.max_depth)
+        )
+        depth_tensor = torch.where(valid_mask, depth_tensor, torch.zeros_like(depth_tensor))
+
+        return {
+            "pixel_values": img_tensor,
+            "depth": depth_tensor,
+            "valid_mask": valid_mask,
+            "pose": torch.from_numpy(pose).float(),
+            "scene": sample["scene"],
+            "frame_id": sample["frame_id"],
+        }
+
+
+class ReplicaDataset(BaseRGBDDataset):
+    """Replica dataset loader (results/frame*.jpg, results/depth*.png, traj.txt)."""
+
+    def _discover_samples(self) -> List[Dict[str, Any]]:
+        samples: List[Dict[str, Any]] = []
+        for scene in self.scenes:
+            scene_dir = os.path.join(self.root, scene)
+            rgb_paths = sorted(glob(os.path.join(scene_dir, "results", "frame*.jpg")))
+            depth_paths = sorted(glob(os.path.join(scene_dir, "results", "depth*.png")))
+            traj_path = os.path.join(scene_dir, "traj.txt")
+
+            poses: Optional[np.ndarray] = None
+            if os.path.isfile(traj_path):
+                raw_poses = np.loadtxt(traj_path, dtype=np.float32)
+                if raw_poses.ndim == 1:
+                    raw_poses = raw_poses[None, :]
+                poses = raw_poses.reshape(-1, 4, 4)
+
+            n = min(len(rgb_paths), len(depth_paths))
+            for i in range(n):
+                pose = poses[i] if poses is not None and i < len(poses) else np.eye(4, dtype=np.float32)
+                samples.append(
+                    {
+                        "scene": scene,
+                        "frame_id": os.path.splitext(os.path.basename(rgb_paths[i]))[0],
+                        "rgb_path": rgb_paths[i],
+                        "depth_path": depth_paths[i],
+                        "pose": pose,
+                    }
+                )
+        return samples
+
+    def _load_frame(self, sample: Dict[str, Any]) -> Tuple[Image.Image, np.ndarray, np.ndarray]:
+        rgb = Image.open(sample["rgb_path"]).convert("RGB")
+        depth_raw = cv2.imread(sample["depth_path"], cv2.IMREAD_UNCHANGED)
+        if depth_raw is None:
+            raise IOError(f"Failed to read depth image: {sample['depth_path']}")
+        depth_m = depth_raw.astype(np.float32) / self.depth_scale
+        return rgb, depth_m, sample["pose"]
+
+
+class ScanNetppDataset(BaseRGBDDataset):
+    """Phase 2 adapter for ScanNet++ v2 (iphone/rgb, iphone/depth, iphone/pose_intrinsic_imu.json)."""
+
+    def _discover_samples(self) -> List[Dict[str, Any]]:
+        samples: List[Dict[str, Any]] = []
+        for scene in self.scenes:
+            scene_dir = os.path.join(self.root, scene, "iphone")
+            rgb_paths = sorted(glob(os.path.join(scene_dir, "rgb", "*.jpg")))
+            depth_dir = os.path.join(scene_dir, "depth")
+            pose_json = os.path.join(scene_dir, "pose_intrinsic_imu.json")
+            pose_map = {}
+            if os.path.isfile(pose_json):
+                with open(pose_json, "r") as f:
+                    pose_map = json.load(f)
+
+            for rgb_p in rgb_paths:
+                stem = os.path.splitext(os.path.basename(rgb_p))[0]
+                depth_p = os.path.join(depth_dir, f"{stem}.png")
+                if not os.path.isfile(depth_p):
+                    continue
+                pose = np.array(
+                    pose_map.get(stem, {}).get("aligned_pose", np.eye(4)), dtype=np.float32
+                ).reshape(4, 4)
+                samples.append(
+                    {
+                        "scene": scene,
+                        "frame_id": stem,
+                        "rgb_path": rgb_p,
+                        "depth_path": depth_p,
+                        "pose": pose,
+                    }
+                )
+        return samples
+
+    def _load_frame(self, sample: Dict[str, Any]) -> Tuple[Image.Image, np.ndarray, np.ndarray]:
+        rgb = Image.open(sample["rgb_path"]).convert("RGB")
+        depth_raw = cv2.imread(sample["depth_path"], cv2.IMREAD_UNCHANGED)
+        if depth_raw is None:
+            raise IOError(f"Failed to read depth image: {sample['depth_path']}")
+        # ScanNet++ iPhone depth is stored in millimeters (uint16)
+        depth_m = depth_raw.astype(np.float32) / 1000.0
+        return rgb, depth_m, sample["pose"]
+
+
+DATASET_REGISTRY = {
+    "replica": ReplicaDataset,
+    "scannetpp": ScanNetppDataset,
+}
+
+
+def build_dataset(cfg: Dict[str, Any], split: str = "train") -> BaseRGBDDataset:
+    """Instantiate train or val dataset from config."""
+    ds_cfg = cfg["dataset"]
+    name = ds_cfg["name"].lower()
+    if name not in DATASET_REGISTRY:
+        raise ValueError(f"Unknown dataset '{name}'. Available: {list(DATASET_REGISTRY)}")
+
+    scenes = ds_cfg["train_scenes"] if split == "train" else ds_cfg["val_scenes"]
+    return DATASET_REGISTRY[name](
+        root=ds_cfg["root"],
+        scenes=scenes,
+        backbone=cfg["model"]["backbone"],
+        image_size=cfg["model"]["image_size"],
+        depth_scale=ds_cfg.get("depth_scale", 6553.5),
+        min_depth=ds_cfg.get("min_depth", 0.1),
+        max_depth=ds_cfg.get("max_depth", 10.0),
+        augment=(split == "train"),
+    )
+
+
+def create_synthetic_replica_smoke_data(
+    root: str,
+    scenes: Sequence[str] = ("room0", "office0"),
+    num_frames: int = 8,
+    height: int = 240,
+    width: int = 320,
+    depth_scale: float = 6553.5,
+) -> str:
+    """Create a tiny Replica-formatted synthetic RGB-D dataset for smoke testing."""
+    rng = np.random.default_rng(42)
+    yy, xx = np.meshgrid(np.linspace(0, 1, height), np.linspace(0, 1, width), indexing="ij")
+    for scene in scenes:
+        res_dir = os.path.join(root, scene, "results")
+        os.makedirs(res_dir, exist_ok=True)
+        poses = []
+        for idx in range(num_frames):
+            phase = idx * 0.25
+            r = np.clip((0.5 + 0.4 * np.sin(xx * 6.0 + phase)) * 255, 0, 255).astype(np.uint8)
+            g = np.clip((0.5 + 0.4 * np.cos(yy * 5.0 - phase)) * 255, 0, 255).astype(np.uint8)
+            b = np.clip((0.4 + 0.3 * np.sin((xx + yy) * 4.0)) * 255, 0, 255).astype(np.uint8)
+            rgb = np.stack([r, g, b], axis=-1)
+            Image.fromarray(rgb).save(os.path.join(res_dir, f"frame{idx:06d}.jpg"))
+
+            depth_m = 1.5 + 2.0 * yy + 0.5 * np.sin(xx * 3.14 + phase) + rng.normal(0, 0.02, (height, width))
+            depth_m = np.clip(depth_m, 0.3, 8.0)
+            depth_u16 = (depth_m * depth_scale).astype(np.uint16)
+            cv2.imwrite(os.path.join(res_dir, f"depth{idx:06d}.png"), depth_u16)
+
+            pose = np.eye(4, dtype=np.float32)
+            pose[0, 3] = idx * 0.05
+            poses.append(pose.reshape(-1))
+        np.savetxt(os.path.join(root, scene, "traj.txt"), np.stack(poses, axis=0))
+    return root

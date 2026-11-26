@@ -1,0 +1,46 @@
+# Iteration 0 Baseline Configuration (Short Baseline on Real Replica)
+
+experiment_name: "iter0_baseline"
+seed: 42
+output_dir: "checkpoints/iter0_baseline"
+log_dir: "runs/iter0_baseline"
+
+task: "depth"
+model:
+  backbone: "facebook/dinov2-base"
+  image_size: 224
+  mode: "lora"
+  gradient_checkpointing: true
+  head:
+    features: 128
+    min_depth: 0.1
+    max_depth: 10.0
+  lora:
+    r: 8
+    lora_alpha: 16
+    lora_dropout: 0.05
+    target_modules: ["query", "value"]
+
+dataset:
+  name: "replica"
+  root: "data/Replica"
+  train_scenes: ["room0", "room1"]
+  val_scenes: ["office0"]
+  depth_scale: 6553.5
+  min_depth: 0.1
+  max_depth: 10.0
+  num_workers: 2
+  pin_memory: true
+
+training:
+  epochs: 4
+  batch_size: 4
+  grad_accum_steps: 8
+  precision: "bf16"
+  lr: 3.0e-4
+  weight_decay: 1.0e-2
+  warmup_ratio: 0.1
+  max_grad_norm: 1.0
+  val_every_epochs: 1
+  save_every_epochs: 2
+  resume_from: null
