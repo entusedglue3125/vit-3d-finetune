@@ -238,7 +238,10 @@ def main() -> None:
     model = build_model(cfg).to(device)
     print(model.parameter_summary())
 
-    criterion = DepthLoss()
+    criterion = DepthLoss(
+        si_weight=float(tr_cfg.get("si_weight", 0.5)),
+        grad_weight=float(tr_cfg.get("grad_weight", 0.25)),
+    )
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
         trainable_params,

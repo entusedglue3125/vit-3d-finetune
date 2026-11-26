@@ -54,6 +54,12 @@ def main() -> None:
     totals = {"abs_rel": 0.0, "rmse": 0.0, "delta1": 0.0}
     n_batches = 0
     saved = 0
+    vis_indices = (
+        set(np.linspace(0, len(val_ds) - 1, num=min(args.num_vis, len(val_ds)), dtype=int).tolist())
+        if args.num_vis > 0 and len(val_ds) > 0
+        else set()
+    )
+    sample_idx = 0
 
     with torch.inference_mode():
         for batch in val_loader:
@@ -70,30 +76,30 @@ def main() -> None:
             n_batches += 1
 
             for i in range(px.shape[0]):
-                if saved >= args.num_vis:
-                    break
-                rgb_vis = _denormalize_image(px[i], val_ds.mean, val_ds.std)
-                gt_np = depth[i, 0].cpu().numpy()
-                pred_np = pred[i, 0].float().cpu().numpy()
-                vmax = float(max(gt_np.max(), pred_np.max(), 1.0))
+                if sample_idx in vis_indices:
+                    rgb_vis = _denormalize_image(px[i], val_ds.mean, val_ds.std)
+                    gt_np = depth[i, 0].cpu().numpy()
+                    pred_np = pred[i, 0].float().cpu().numpy()
+                    vmax = float(max(gt_np.max(), pred_np.max(), 1.0))
 
-                fig, axes = plt.subplots(1, 3, figsize=(12, 4))
-                axes[0].imshow(rgb_vis)
-                axes[0].set_title("Input RGB")
-                axes[1].imshow(gt_np, cmap="turbo", vmin=0, vmax=vmax)
-                axes[1].set_title("Ground Truth Depth (m)")
-                axes[2].imshow(pred_np, cmap="turbo", vmin=0, vmax=vmax)
-                axes[2].set_title("Predicted Depth (m)")
-                for ax in axes:
-                    ax.axis("off")
+                    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+                    axes[0].imshow(rgb_vis)
+                    axes[0].set_title("Input RGB")
+                    axes[1].imshow(gt_np, cmap="turbo", vmin=0, vmax=vmax)
+                    axes[1].set_title("Ground Truth Depth (m)")
+                    axes[2].imshow(pred_np, cmap="turbo", vmin=0, vmax=vmax)
+                    axes[2].set_title("Predicted Depth (m)")
+                    for ax in axes:
+                        ax.axis("off")
 
-                out_file = os.path.join(
-                    args.output_dir, f"{batch['scene'][i]}_{batch['frame_id'][i]}.png"
-                )
-                plt.tight_layout()
-                plt.savefig(out_file, dpi=150)
-                plt.close(fig)
-                saved += 1
+                    out_file = os.path.join(
+                        args.output_dir, f"{batch['scene'][i]}_{batch['frame_id'][i]}.png"
+                    )
+                    plt.tight_layout()
+                    plt.savefig(out_file, dpi=150)
+                    plt.close(fig)
+                    saved += 1
+                sample_idx += 1
 
     avg = {k: v / max(n_batches, 1) for k, v in totals.items()}
     print(

@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 import torch
 from torch.utils.data import Dataset
+import torchvision.transforms as T
 import torchvision.transforms.functional as TF
 from transformers import AutoImageProcessor
 
@@ -35,6 +36,8 @@ class BaseRGBDDataset(Dataset, ABC):
         min_depth: float = 0.1,
         max_depth: float = 10.0,
         augment: bool = False,
+        random_crop: bool = False,
+        color_jitter: Optional[Dict[str, float]] = None,
     ) -> None:
         super().__init__()
         self.root = root
@@ -44,6 +47,15 @@ class BaseRGBDDataset(Dataset, ABC):
         self.min_depth = float(min_depth)
         self.max_depth = float(max_depth)
         self.augment = augment
+        self.random_crop = bool(random_crop) and self.augment
+        self.color_jitter = None
+        if self.augment and isinstance(color_jitter, dict):
+            b = float(color_jitter.get("brightness", 0.0))
+            c = float(color_jitter.get("contrast", 0.0))
+            s = float(color_jitter.get("saturation", 0.0))
+            h = float(color_jitter.get("hue", 0.0))
+            if any(v > 0.0 for v in (b, c, s, h)):
+                self.color_jitter = T.ColorJitter(brightness=b, contrast=c, saturation=s, hue=h)
         self.mean, self.std = _load_image_norm_params(backbone)
         self.samples: List[Dict[str, Any]] = self._discover_samples()
         if not self.samples:
@@ -66,11 +78,17 @@ class BaseRGBDDataset(Dataset, ABC):
         sample = self.samples[idx]
         rgb_pil, depth_m, pose = self._load_frame(sample)
 
-        # Center-crop to square then resize to (image_size, image_size)
+        # Square crop (random offset along wide frame during training if enabled, else center) then resize
         w, h = rgb_pil.size
         crop_side = min(w, h)
-        left = (w - crop_side) // 2
-        top = (h - crop_side) // 2
+        if self.random_crop:
+            max_left = w - crop_side
+            max_top = h - crop_side
+            left = int(torch.randint(0, max_left + 1, (1,)).item()) if max_left > 0 else 0
+            top = int(torch.randint(0, max_top + 1, (1,)).item()) if max_top > 0 else 0
+        else:
+            left = (w - crop_side) // 2
+            top = (h - crop_side) // 2
 
         rgb_crop = rgb_pil.crop((left, top, left + crop_side, top + crop_side))
         rgb_resized = rgb_crop.resize((self.image_size, self.image_size), Image.Resampling.BILINEAR)
@@ -81,9 +99,13 @@ class BaseRGBDDataset(Dataset, ABC):
         )
 
         # Optional horizontal flip augmentation
-        if self.augment and np.random.rand() < 0.5:
+        if self.augment and torch.rand(1).item() < 0.5:
             rgb_resized = TF.hflip(rgb_resized)
             depth_resized = np.ascontiguousarray(depth_resized[:, ::-1])
+
+        # Optional photometric jitter (RGB only; metric depth remains exact)
+        if self.color_jitter is not None:
+            rgb_resized = self.color_jitter(rgb_resized)
 
         img_tensor = TF.to_tensor(rgb_resized)  # [3, H, W] in [0, 1]
         img_tensor = TF.normalize(img_tensor, mean=self.mean, std=self.std)
@@ -205,6 +227,7 @@ def build_dataset(cfg: Dict[str, Any], split: str = "train") -> BaseRGBDDataset:
         raise ValueError(f"Unknown dataset '{name}'. Available: {list(DATASET_REGISTRY)}")
 
     scenes = ds_cfg["train_scenes"] if split == "train" else ds_cfg["val_scenes"]
+    aug_cfg = (ds_cfg.get("augmentations") or {}) if split == "train" else {}
     return DATASET_REGISTRY[name](
         root=ds_cfg["root"],
         scenes=scenes,
@@ -214,6 +237,8 @@ def build_dataset(cfg: Dict[str, Any], split: str = "train") -> BaseRGBDDataset:
         min_depth=ds_cfg.get("min_depth", 0.1),
         max_depth=ds_cfg.get("max_depth", 10.0),
         augment=(split == "train"),
+        random_crop=bool(aug_cfg.get("random_crop", False)),
+        color_jitter=aug_cfg.get("color_jitter"),
     )
 
 
