@@ -5,3 +5,4 @@ Hardware Limits: `< 8 GB VRAM`, `< 16 GB RAM`.
 
 | Iter | Hypothesis / Change | Peak VRAM | val_abs_rel | val_rmse | val_delta1 | Status (Keep/Revert) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 0 | Baseline (DINOv2-base + DPT head, LoRA r=8, lr=3e-4, 4 epochs, bf16) | 720.5 MB allocated / 1452 MiB nvidia-smi | 0.2021 | 0.4768 | 0.711 | Keep (SUCCESS) |
