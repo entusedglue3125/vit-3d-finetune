@@ -10,3 +10,4 @@ Hardware Limits: `< 8 GB VRAM`, `< 16 GB RAM`.
 | 2 | Tier 3: DPTDepthHeadV2 (multi-scale reassemble + RGB edge stem + fp32 log-depth) | 1198.9 MB allocated / 1650 MiB nvidia-smi | 0.1310 | 0.3257 | 0.851 | Keep |
 | 3 | Data Diversity: Expand Replica train scenes 2 -> 7 rooms/offices (14,000 frames), bs=8, 5 epochs | 2023.2 MB allocated | 0.1164 | 0.3085 | 0.854 | Keep |
 | 4 | DPTDepthHeadV3 (CLS readout + scale_head) + Log-L1 + 4-scale log-grad (224px) | 2048.8 MB allocated | 0.1258 | 0.3234 | 0.822 | Revert (scale_head memorized room identity; kept 0.9853 aligned & 4-scale grad insight) |
+| 5 | 336px + LoRA r=16 (q/k/v/dense) + dpt_v2 + Log-L1 + 4-scale log-grad (stopped at Ep 3) | ~2672 MiB nvidia-smi | 0.1497 | 0.3874 | 0.697 | Revert (catastrophic room overfitting: train=0.992-0.999, office0=0.697; motivated Diff-LR + scale aug) |

@@ -38,6 +38,8 @@ class BaseRGBDDataset(Dataset, ABC):
         augment: bool = False,
         random_crop: bool = False,
         color_jitter: Optional[Dict[str, float]] = None,
+        scale_range: Optional[Sequence[float]] = None,
+        scale_prob: float = 0.7,
     ) -> None:
         super().__init__()
         self.root = root
@@ -48,6 +50,12 @@ class BaseRGBDDataset(Dataset, ABC):
         self.max_depth = float(max_depth)
         self.augment = augment
         self.random_crop = bool(random_crop) and self.augment
+        self.scale_range: Optional[Tuple[float, float]] = None
+        if self.augment and scale_range is not None and len(scale_range) == 2:
+            s_min, s_max = float(scale_range[0]), float(scale_range[1])
+            if 0.2 <= s_min <= s_max <= 1.0:
+                self.scale_range = (s_min, s_max)
+        self.scale_prob = float(scale_prob)
         self.color_jitter = None
         if self.augment and isinstance(color_jitter, dict):
             b = float(color_jitter.get("brightness", 0.0))
@@ -78,9 +86,16 @@ class BaseRGBDDataset(Dataset, ABC):
         sample = self.samples[idx]
         rgb_pil, depth_m, pose = self._load_frame(sample)
 
-        # Square crop (random offset along wide frame during training if enabled, else center) then resize
+        # Square crop (optional canonical pinhole scale zoom + random offset during training, else center)
         w, h = rgb_pil.size
-        crop_side = min(w, h)
+        base_side = min(w, h)
+        scale = 1.0
+        if self.scale_range is not None and torch.rand(1).item() < self.scale_prob:
+            s_min, s_max = self.scale_range
+            scale = float(torch.empty(1).uniform_(s_min, s_max).item())
+        crop_side = max(32, min(base_side, int(round(base_side * scale))))
+        actual_scale = crop_side / float(base_side)
+
         if self.random_crop:
             max_left = w - crop_side
             max_top = h - crop_side
@@ -97,6 +112,9 @@ class BaseRGBDDataset(Dataset, ABC):
         depth_resized = cv2.resize(
             depth_crop, (self.image_size, self.image_size), interpolation=cv2.INTER_NEAREST
         )
+        if actual_scale != 1.0:
+            # Pinhole perspective invariance: zooming in by 1/s scales metric depth by s
+            depth_resized = depth_resized * actual_scale
 
         # Optional horizontal flip augmentation
         if self.augment and torch.rand(1).item() < 0.5:
@@ -227,7 +245,7 @@ def build_dataset(cfg: Dict[str, Any], split: str = "train") -> BaseRGBDDataset:
         raise ValueError(f"Unknown dataset '{name}'. Available: {list(DATASET_REGISTRY)}")
 
     scenes = ds_cfg["train_scenes"] if split == "train" else ds_cfg["val_scenes"]
-    aug_cfg = (ds_cfg.get("augmentations") or {}) if split == "train" else {}
+    aug_cfg = (ds_cfg.get("augmentations") or ds_cfg) if split == "train" else {}
     return DATASET_REGISTRY[name](
         root=ds_cfg["root"],
         scenes=scenes,
@@ -239,6 +257,8 @@ def build_dataset(cfg: Dict[str, Any], split: str = "train") -> BaseRGBDDataset:
         augment=(split == "train"),
         random_crop=bool(aug_cfg.get("random_crop", False)),
         color_jitter=aug_cfg.get("color_jitter"),
+        scale_range=aug_cfg.get("scale_range"),
+        scale_prob=float(aug_cfg.get("scale_prob", 0.7)),
     )
 
 

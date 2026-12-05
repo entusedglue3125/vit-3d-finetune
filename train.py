@@ -280,12 +280,22 @@ def main() -> None:
         l1_weight=float(tr_cfg.get("l1_weight", 1.0)),
         log_l1_weight=float(tr_cfg.get("log_l1_weight", 0.0)),
     )
-    trainable_params = [p for p in model.parameters() if p.requires_grad]
+    head_lr = float(tr_cfg["lr"])
+    backbone_lr = float(tr_cfg.get("backbone_lr", head_lr))
+    backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
+    head_params = [p for p in model.head.parameters() if p.requires_grad]
+    trainable_params = backbone_params + head_params
+    param_groups = []
+    if backbone_params:
+        param_groups.append({"params": backbone_params, "lr": backbone_lr})
+    if head_params:
+        param_groups.append({"params": head_params, "lr": head_lr})
     optimizer = torch.optim.AdamW(
-        trainable_params,
-        lr=float(tr_cfg["lr"]),
+        param_groups,
+        lr=head_lr,
         weight_decay=float(tr_cfg.get("weight_decay", 1e-2)),
     )
+    print(f"Optimizer LR -> backbone={backbone_lr:.2e} ({len(backbone_params)} tensors) | head={head_lr:.2e} ({len(head_params)} tensors)")
 
     use_amp, amp_dtype = get_amp_dtype(tr_cfg.get("precision", "bf16"))
     print(f"Device: {device} | AMP: {use_amp} ({amp_dtype}) | Train samples: {len(train_ds)} | Val samples: {len(val_ds)}")
