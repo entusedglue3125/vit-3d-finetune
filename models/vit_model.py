@@ -241,19 +241,111 @@ class DPTDepthHeadV2(nn.Module):
                 )
                 fused = self.fusions[idx](fused + feats[idx])
 
-            px_f = pixel_values.float()
-            rgb_full = self.rgb_stem_full(px_f)
-            rgb_half = self.rgb_stem_half(rgb_full)
-
-            # Progressive upsampling: ph*4 -> ph*8 -> H/2 -> H
-            x = self.up_x8(fused)
-            x = F.interpolate(x, size=rgb_half.shape[-2:], mode="bilinear", align_corners=False)
-            x = self.fuse_half(torch.cat([x, rgb_half], dim=1))
-            x = F.interpolate(x, size=(out_h, out_w), mode="bilinear", align_corners=False)
-            x = self.fuse_full(torch.cat([x, rgb_full], dim=1))
-
-            logits = self.out_conv(x)
+            logits = self._decode_logits(fused, pixel_values, out_h, out_w)
             return self.min_depth * torch.exp(self.log_depth_ratio * torch.sigmoid(logits))
+
+    def _decode_logits(
+        self,
+        fused: torch.Tensor,
+        pixel_values: torch.Tensor,
+        out_h: int,
+        out_w: int,
+    ) -> torch.Tensor:
+        """Progressive RGB-guided conv upsampling from fused DPT grid to full-res log-depth logits."""
+        px_f = pixel_values.float()
+        rgb_full = self.rgb_stem_full(px_f)
+        rgb_half = self.rgb_stem_half(rgb_full)
+
+        # Progressive upsampling: ph*4 -> ph*8 -> H/2 -> H
+        x = self.up_x8(fused)
+        x = F.interpolate(x, size=rgb_half.shape[-2:], mode="bilinear", align_corners=False)
+        x = self.fuse_half(torch.cat([x, rgb_half], dim=1))
+        x = F.interpolate(x, size=(out_h, out_w), mode="bilinear", align_corners=False)
+        x = self.fuse_full(torch.cat([x, rgb_full], dim=1))
+        return self.out_conv(x)
+
+
+class DPTDepthHeadV3(DPTDepthHeadV2):
+    """DPTDepthHeadV2 + multi-scale ViT [CLS] readout injection and global metric log-scale calibrator."""
+
+    def __init__(
+        self,
+        embed_dim: int,
+        features: int = 128,
+        min_depth: float = 0.1,
+        max_depth: float = 10.0,
+        hook_layers: Sequence[int] = (2, 5, 8, 11),
+    ) -> None:
+        super().__init__(
+            embed_dim=embed_dim,
+            features=features,
+            min_depth=min_depth,
+            max_depth=max_depth,
+            hook_layers=hook_layers,
+        )
+        self.log_min_depth = math.log(self.min_depth)
+        self.log_max_depth = math.log(self.max_depth)
+        self.cls_projs = nn.ModuleList(
+            [nn.Linear(embed_dim, features) for _ in self.hook_layers]
+        )
+        self.scale_head = nn.Sequential(
+            nn.LayerNorm(embed_dim + features),
+            nn.Linear(embed_dim + features, features),
+            nn.GELU(),
+            nn.Linear(features, 1),
+        )
+        # Zero-init global metric log-scale offset so step 0 starts calibrated near midpoint
+        nn.init.zeros_(self.scale_head[-1].weight)
+        nn.init.zeros_(self.scale_head[-1].bias)
+
+    def forward(
+        self,
+        hidden_states: Sequence[torch.Tensor],
+        patch_grid: Sequence[int],
+        out_size: Sequence[int],
+        pixel_values: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if pixel_values is None:
+            raise ValueError("DPTDepthHeadV3 requires pixel_values for the RGB edge stem.")
+
+        ph, pw = patch_grid
+        out_h, out_w = int(out_size[0]), int(out_size[1])
+        n_patches = ph * pw
+        device_type = "cuda" if pixel_values.is_cuda else "cpu"
+
+        with torch.amp.autocast(device_type, enabled=False):
+            feats: List[torch.Tensor] = []
+            for layer_idx, proj, cls_proj, reassemble in zip(
+                self.hook_layers, self.projects, self.cls_projs, self.reassemble
+            ):
+                hs = hidden_states[min(layer_idx + 1, len(hidden_states) - 1)].float()
+                cls_tok = hs[:, 0, :]
+                spatial = hs[:, -n_patches:, :]
+                b, _, c = spatial.shape
+                feat = spatial.transpose(1, 2).reshape(b, c, ph, pw)
+                reassembled = reassemble(proj(feat))
+                feats.append(reassembled + cls_proj(cls_tok).view(b, -1, 1, 1))
+
+            fused = self.fusions[3](feats[3])
+            for idx in (2, 1, 0):
+                fused = F.interpolate(
+                    fused, size=feats[idx].shape[-2:], mode="bilinear", align_corners=False
+                )
+                fused = self.fusions[idx](fused + feats[idx])
+
+            logits = self._decode_logits(fused, pixel_values, out_h, out_w)
+            last_cls = hidden_states[-1][:, 0, :].float()
+            fused_pool = F.adaptive_avg_pool2d(fused, 1).flatten(1)
+            delta_log_scale = 0.7 * torch.tanh(
+                self.scale_head(torch.cat([last_cls, fused_pool], dim=1))
+            ).view(fused.shape[0], 1, 1, 1)
+
+            log_depth = (
+                self.log_min_depth
+                + self.log_depth_ratio * torch.sigmoid(logits)
+                + delta_log_scale
+            ).clamp(self.log_min_depth, self.log_max_depth)
+            return torch.exp(log_depth)
 
 
 class PoseMLPHead(nn.Module):
@@ -339,7 +431,11 @@ class ViTFineTuneModel(nn.Module):
         head_cfg = m_cfg.get("head", {})
         if self.task == "depth":
             head_type = str(head_cfg.get("type", "dpt_v1")).lower()
-            head_cls = {"dpt_v1": DPTDepthHead, "dpt_v2": DPTDepthHeadV2}.get(head_type)
+            head_cls = {
+                "dpt_v1": DPTDepthHead,
+                "dpt_v2": DPTDepthHeadV2,
+                "dpt_v3": DPTDepthHeadV3,
+            }.get(head_type)
             if head_cls is None:
                 raise ValueError(f"Unsupported model.head.type={head_type!r}")
             self.head = head_cls(

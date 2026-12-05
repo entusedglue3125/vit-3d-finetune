@@ -20,7 +20,7 @@ from models.vit_model import build_model
 
 
 class DepthLoss(nn.Module):
-    """Masked L1 + Scale-Invariant Log + Multi-scale Gradient loss for metric depth."""
+    """Masked L1 + Log-L1 + Scale-Invariant Log + Multi-scale Gradient loss for metric depth."""
 
     def __init__(
         self,
@@ -28,12 +28,16 @@ class DepthLoss(nn.Module):
         grad_weight: float = 0.25,
         num_grad_scales: int = 1,
         grad_log_space: bool = False,
+        l1_weight: float = 1.0,
+        log_l1_weight: float = 0.0,
     ) -> None:
         super().__init__()
-        self.si_weight = si_weight
-        self.grad_weight = grad_weight
+        self.si_weight = float(si_weight)
+        self.grad_weight = float(grad_weight)
         self.num_grad_scales = int(num_grad_scales)
         self.grad_log_space = bool(grad_log_space)
+        self.l1_weight = float(l1_weight)
+        self.log_l1_weight = float(log_l1_weight)
 
     @staticmethod
     def _single_scale_grad(
@@ -61,10 +65,14 @@ class DepthLoss(nn.Module):
 
         p = pred[valid]
         t = target[valid]
-        l1 = F.l1_loss(p, t)
-
         log_diff = torch.log(p.clamp_min(1e-4)) - torch.log(t.clamp_min(1e-4))
         si_loss = torch.sqrt((log_diff ** 2).mean() - 0.85 * (log_diff.mean() ** 2) + 1e-6)
+
+        total = self.si_weight * si_loss
+        if self.l1_weight > 0.0:
+            total = total + self.l1_weight * F.l1_loss(p, t)
+        if self.log_l1_weight > 0.0:
+            total = total + self.log_l1_weight * torch.abs(log_diff).mean()
 
         # Edge-preserving gradient loss across 1..num_grad_scales resolutions
         m_f = valid.float()
@@ -79,7 +87,7 @@ class DepthLoss(nn.Module):
                 m_f[:, :, ::stride, ::stride],
             )
         grad_loss = grad_loss / max(self.num_grad_scales, 1)
-        return l1 + self.si_weight * si_loss + self.grad_weight * grad_loss
+        return total + self.grad_weight * grad_loss
 
 
 @torch.no_grad()
@@ -249,6 +257,7 @@ def main() -> None:
         shuffle=True,
         num_workers=int(ds_cfg.get("num_workers", 2)),
         pin_memory=bool(ds_cfg.get("pin_memory", True)),
+        persistent_workers=int(ds_cfg.get("num_workers", 2)) > 0,
         drop_last=False,
     )
     val_loader = DataLoader(
@@ -257,6 +266,7 @@ def main() -> None:
         shuffle=False,
         num_workers=int(ds_cfg.get("num_workers", 2)),
         pin_memory=bool(ds_cfg.get("pin_memory", True)),
+        persistent_workers=int(ds_cfg.get("num_workers", 2)) > 0,
     )
 
     model = build_model(cfg).to(device)
@@ -267,6 +277,8 @@ def main() -> None:
         grad_weight=float(tr_cfg.get("grad_weight", 0.25)),
         num_grad_scales=int(tr_cfg.get("num_grad_scales", 1)),
         grad_log_space=bool(tr_cfg.get("grad_log_space", False)),
+        l1_weight=float(tr_cfg.get("l1_weight", 1.0)),
+        log_l1_weight=float(tr_cfg.get("log_l1_weight", 0.0)),
     )
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
