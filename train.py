@@ -22,10 +22,35 @@ from models.vit_model import build_model
 class DepthLoss(nn.Module):
     """Masked L1 + Scale-Invariant Log + Multi-scale Gradient loss for metric depth."""
 
-    def __init__(self, si_weight: float = 0.5, grad_weight: float = 0.25) -> None:
+    def __init__(
+        self,
+        si_weight: float = 0.5,
+        grad_weight: float = 0.25,
+        num_grad_scales: int = 1,
+        grad_log_space: bool = False,
+    ) -> None:
         super().__init__()
         self.si_weight = si_weight
         self.grad_weight = grad_weight
+        self.num_grad_scales = int(num_grad_scales)
+        self.grad_log_space = bool(grad_log_space)
+
+    @staticmethod
+    def _single_scale_grad(
+        pred: torch.Tensor, target: torch.Tensor, mask_f: torch.Tensor
+    ) -> torch.Tensor:
+        dx_p = pred[:, :, :, 1:] - pred[:, :, :, :-1]
+        dx_t = target[:, :, :, 1:] - target[:, :, :, :-1]
+        mx = mask_f[:, :, :, 1:] * mask_f[:, :, :, :-1]
+
+        dy_p = pred[:, :, 1:, :] - pred[:, :, :-1, :]
+        dy_t = target[:, :, 1:, :] - target[:, :, :-1, :]
+        my = mask_f[:, :, 1:, :] * mask_f[:, :, :-1, :]
+
+        return (
+            (torch.abs(dx_p - dx_t) * mx).sum() / mx.sum().clamp_min(1.0)
+            + (torch.abs(dy_p - dy_t) * my).sum() / my.sum().clamp_min(1.0)
+        )
 
     def forward(
         self, pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor
@@ -41,20 +66,19 @@ class DepthLoss(nn.Module):
         log_diff = torch.log(p.clamp_min(1e-4)) - torch.log(t.clamp_min(1e-4))
         si_loss = torch.sqrt((log_diff ** 2).mean() - 0.85 * (log_diff.mean() ** 2) + 1e-6)
 
-        # Edge-preserving gradient loss on valid pairs
+        # Edge-preserving gradient loss across 1..num_grad_scales resolutions
         m_f = valid.float()
-        dx_p = pred[:, :, :, 1:] - pred[:, :, :, :-1]
-        dx_t = target[:, :, :, 1:] - target[:, :, :, :-1]
-        mx = m_f[:, :, :, 1:] * m_f[:, :, :, :-1]
-
-        dy_p = pred[:, :, 1:, :] - pred[:, :, :-1, :]
-        dy_t = target[:, :, 1:, :] - target[:, :, :-1, :]
-        my = m_f[:, :, 1:, :] * m_f[:, :, :-1, :]
-
-        grad_loss = (
-            (torch.abs(dx_p - dx_t) * mx).sum() / mx.sum().clamp_min(1.0)
-            + (torch.abs(dy_p - dy_t) * my).sum() / my.sum().clamp_min(1.0)
-        )
+        gp = torch.log(pred.clamp_min(1e-4)) if self.grad_log_space else pred
+        gt = torch.log(target.clamp_min(1e-4)) if self.grad_log_space else target
+        grad_loss = pred.new_zeros(())
+        for scale in range(self.num_grad_scales):
+            stride = 1 << scale
+            grad_loss = grad_loss + self._single_scale_grad(
+                gp[:, :, ::stride, ::stride],
+                gt[:, :, ::stride, ::stride],
+                m_f[:, :, ::stride, ::stride],
+            )
+        grad_loss = grad_loss / max(self.num_grad_scales, 1)
         return l1 + self.si_weight * si_loss + self.grad_weight * grad_loss
 
 
@@ -241,6 +265,8 @@ def main() -> None:
     criterion = DepthLoss(
         si_weight=float(tr_cfg.get("si_weight", 0.5)),
         grad_weight=float(tr_cfg.get("grad_weight", 0.25)),
+        num_grad_scales=int(tr_cfg.get("num_grad_scales", 1)),
+        grad_log_space=bool(tr_cfg.get("grad_log_space", False)),
     )
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
