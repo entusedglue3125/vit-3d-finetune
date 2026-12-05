@@ -7,3 +7,4 @@ Hardware Limits: `< 8 GB VRAM`, `< 16 GB RAM`.
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 0 | Baseline (DINOv2-base + DPT head, LoRA r=8, lr=3e-4, 4 epochs, bf16) | 720.5 MB allocated / 1452 MiB nvidia-smi | 0.2021 | 0.4768 | 0.711 | Keep (SUCCESS) |
 | 1 | Tier 1: random_crop + ColorJitter + lr=2e-4 + wd=0.05 + 8 epochs | 1058.9 MB allocated / 1827 MiB nvidia-smi | 0.1673 | 0.4096 | 0.775 | Keep |
+| 2 | Tier 3: DPTDepthHeadV2 (multi-scale reassemble + RGB edge stem + fp32 log-depth) | 1198.9 MB allocated / 1650 MiB nvidia-smi | 0.1310 | 0.3257 | 0.851 | Keep |
