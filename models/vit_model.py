@@ -1,4 +1,5 @@
-from typing import Any, Dict, List, Sequence
+import math
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -59,6 +60,7 @@ class DPTDepthHead(nn.Module):
         hidden_states: Sequence[torch.Tensor],
         patch_grid: Sequence[int],
         out_size: Sequence[int],
+        pixel_values: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         ph, pw = patch_grid
         n_patches = ph * pw
@@ -88,6 +90,172 @@ class DPTDepthHead(nn.Module):
         return self.min_depth + (self.max_depth - self.min_depth) * norm_depth
 
 
+def _make_group_norm(num_channels: int, max_groups: int = 8) -> nn.GroupNorm:
+    """Create GroupNorm with the largest valid group count <= max_groups."""
+    groups = min(max_groups, num_channels)
+    while groups > 1 and num_channels % groups != 0:
+        groups -= 1
+    return nn.GroupNorm(num_groups=groups, num_channels=num_channels)
+
+
+class _ResidualConvBlockGN(nn.Module):
+    """Lightweight 2x 3x3 residual block with GroupNorm + GELU."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(channels),
+            nn.GELU(),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(channels),
+        )
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(x + self.block(x))
+
+
+class DPTDepthHeadV2(nn.Module):
+    """Multi-scale DPT Reassemble + progressive RGB-guided conv upsampling + fp32 log-depth head."""
+
+    def __init__(
+        self,
+        embed_dim: int,
+        features: int = 128,
+        min_depth: float = 0.1,
+        max_depth: float = 10.0,
+        hook_layers: Sequence[int] = (2, 5, 8, 11),
+    ) -> None:
+        super().__init__()
+        if len(hook_layers) != 4:
+            raise ValueError(f"DPTDepthHeadV2 expects 4 hook_layers, got {hook_layers}")
+        self.min_depth = float(min_depth)
+        self.max_depth = float(max_depth)
+        self.log_depth_ratio = math.log(self.max_depth / self.min_depth)
+        self.hook_layers = tuple(hook_layers)
+
+        mid_ch = max(32, features // 2)
+        low_ch = max(16, features // 4)
+
+        self.projects = nn.ModuleList(
+            [nn.Conv2d(embed_dim, features, kernel_size=1) for _ in self.hook_layers]
+        )
+        # DPT Reassemble: shallow -> fine (4x, 2x), deep -> coarse (1x, 0.5x)
+        self.reassemble = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.ConvTranspose2d(features, features, kernel_size=2, stride=2, bias=False),
+                    _make_group_norm(features),
+                    nn.GELU(),
+                    nn.ConvTranspose2d(features, features, kernel_size=2, stride=2),
+                ),
+                nn.ConvTranspose2d(features, features, kernel_size=2, stride=2),
+                nn.Conv2d(features, features, kernel_size=3, padding=1),
+                nn.Conv2d(features, features, kernel_size=3, stride=2, padding=1),
+            ]
+        )
+        self.fusions = nn.ModuleList(
+            [_ResidualConvBlockGN(features) for _ in self.hook_layers]
+        )
+
+        # Lightweight 2-stage RGB edge stem at H and H/2 resolution
+        self.rgb_stem_full = nn.Sequential(
+            nn.Conv2d(3, low_ch, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(low_ch),
+            nn.GELU(),
+            nn.Conv2d(low_ch, low_ch, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(low_ch),
+            nn.GELU(),
+        )
+        self.rgb_stem_half = nn.Sequential(
+            nn.Conv2d(low_ch, mid_ch, kernel_size=3, stride=2, padding=1, bias=False),
+            _make_group_norm(mid_ch),
+            nn.GELU(),
+            nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(mid_ch),
+            nn.GELU(),
+        )
+
+        # Progressive conv-upsampling: ph*4 -> ph*8 -> H/2 -> H
+        self.up_x8 = nn.Sequential(
+            nn.ConvTranspose2d(features, mid_ch, kernel_size=2, stride=2, bias=False),
+            _make_group_norm(mid_ch),
+            nn.GELU(),
+            nn.Conv2d(mid_ch, mid_ch, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(mid_ch),
+            nn.GELU(),
+        )
+        self.fuse_half = nn.Sequential(
+            nn.Conv2d(mid_ch * 2, low_ch, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(low_ch),
+            nn.GELU(),
+            _ResidualConvBlockGN(low_ch),
+        )
+        self.fuse_full = nn.Sequential(
+            nn.Conv2d(low_ch * 2, low_ch, kernel_size=3, padding=1, bias=False),
+            _make_group_norm(low_ch),
+            nn.GELU(),
+            _ResidualConvBlockGN(low_ch),
+        )
+        self.out_conv = nn.Conv2d(low_ch, 1, kernel_size=1)
+
+        # Center initial log-depth bias near indoor midpoint (~2.2m) rather than 5.05m
+        init_d = min(max(2.2, self.min_depth * 1.1), self.max_depth * 0.9)
+        p = math.log(init_d / self.min_depth) / self.log_depth_ratio
+        p = min(max(p, 1e-4), 1.0 - 1e-4)
+        nn.init.constant_(self.out_conv.bias, math.log(p / (1.0 - p)))
+
+    def forward(
+        self,
+        hidden_states: Sequence[torch.Tensor],
+        patch_grid: Sequence[int],
+        out_size: Sequence[int],
+        pixel_values: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if pixel_values is None:
+            raise ValueError("DPTDepthHeadV2 requires pixel_values for the RGB edge stem.")
+
+        ph, pw = patch_grid
+        out_h, out_w = int(out_size[0]), int(out_size[1])
+        n_patches = ph * pw
+        device_type = "cuda" if pixel_values.is_cuda else "cpu"
+
+        # Execute dense head in pure fp32 to eliminate bf16 ULP quantization on flat surfaces
+        with torch.amp.autocast(device_type, enabled=False):
+            feats: List[torch.Tensor] = []
+            for layer_idx, proj, reassemble in zip(
+                self.hook_layers, self.projects, self.reassemble
+            ):
+                hs = hidden_states[min(layer_idx + 1, len(hidden_states) - 1)].float()
+                spatial = hs[:, -n_patches:, :]
+                b, _, c = spatial.shape
+                feat = spatial.transpose(1, 2).reshape(b, c, ph, pw)
+                feats.append(reassemble(proj(feat)))
+
+            # Top-down residual fusion: 0.5x -> 1x -> 2x -> 4x of patch grid
+            fused = self.fusions[3](feats[3])
+            for idx in (2, 1, 0):
+                fused = F.interpolate(
+                    fused, size=feats[idx].shape[-2:], mode="bilinear", align_corners=False
+                )
+                fused = self.fusions[idx](fused + feats[idx])
+
+            px_f = pixel_values.float()
+            rgb_full = self.rgb_stem_full(px_f)
+            rgb_half = self.rgb_stem_half(rgb_full)
+
+            # Progressive upsampling: ph*4 -> ph*8 -> H/2 -> H
+            x = self.up_x8(fused)
+            x = F.interpolate(x, size=rgb_half.shape[-2:], mode="bilinear", align_corners=False)
+            x = self.fuse_half(torch.cat([x, rgb_half], dim=1))
+            x = F.interpolate(x, size=(out_h, out_w), mode="bilinear", align_corners=False)
+            x = self.fuse_full(torch.cat([x, rgb_full], dim=1))
+
+            logits = self.out_conv(x)
+            return self.min_depth * torch.exp(self.log_depth_ratio * torch.sigmoid(logits))
+
+
 class PoseMLPHead(nn.Module):
     """Lightweight MLP head for 6-DoF relative pose or global regression."""
 
@@ -100,7 +268,7 @@ class PoseMLPHead(nn.Module):
             nn.Linear(embed_dim // 2, out_dim),
         )
 
-    def forward(self, hidden_states: Sequence[torch.Tensor], *_: Any) -> torch.Tensor:
+    def forward(self, hidden_states: Sequence[torch.Tensor], *_: Any, **__: Any) -> torch.Tensor:
         cls_tok = hidden_states[-1][:, 0, :]
         return self.net(cls_tok)
 
@@ -170,7 +338,11 @@ class ViTFineTuneModel(nn.Module):
 
         head_cfg = m_cfg.get("head", {})
         if self.task == "depth":
-            self.head = DPTDepthHead(
+            head_type = str(head_cfg.get("type", "dpt_v1")).lower()
+            head_cls = {"dpt_v1": DPTDepthHead, "dpt_v2": DPTDepthHeadV2}.get(head_type)
+            if head_cls is None:
+                raise ValueError(f"Unsupported model.head.type={head_type!r}")
+            self.head = head_cls(
                 embed_dim=embed_dim,
                 features=int(head_cfg.get("features", 128)),
                 min_depth=float(head_cfg.get("min_depth", 0.1)),
@@ -186,6 +358,8 @@ class ViTFineTuneModel(nn.Module):
         _, _, h, w = pixel_values.shape
         outputs = self.backbone(pixel_values=pixel_values, output_hidden_states=True)
         patch_grid = (h // self.patch_size, w // self.patch_size)
+        if self.task == "depth":
+            return self.head(outputs.hidden_states, patch_grid, (h, w), pixel_values=pixel_values)
         return self.head(outputs.hidden_states, patch_grid, (h, w))
 
     def parameter_summary(self) -> str:
