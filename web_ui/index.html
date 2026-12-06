@@ -100,10 +100,13 @@
 
         <div class="section-header">
           <h2>Phone Motion &amp; IMU Fusion</h2>
-          <span id="vioModeBadge" class="mode-tag">PREVIEW</span>
+          <div class="panel-tools">
+            <button id="btnImuToggle" class="btn-chip active" type="button" title="Enable or disable IMU motion fusion in SLAM">IMU: ON</button>
+            <span id="vioModeBadge" class="mode-tag">PREVIEW</span>
+          </div>
         </div>
 
-        <div class="imu-deck">
+        <div id="imuDeck" class="imu-deck">
           <div class="horizon-box" aria-hidden="true">
             <svg id="horizonSvg" viewBox="0 0 80 80">
               <circle cx="40" cy="40" r="34" fill="#0b0f15" stroke="#283546" stroke-width="1.5" />

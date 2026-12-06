@@ -32,6 +32,7 @@ def main() -> None:
     parser.add_argument("--voxel-size", type=float, default=0.025, help="TSDF voxel size in meters")
     parser.add_argument("--ema", type=float, default=0.25, help="Motion-gated temporal depth EMA strength [0..0.85]")
     parser.add_argument("--no-loop-closure", action="store_true", help="Disable ORB loop closure + pose graph optimization")
+    parser.add_argument("--no-imu", action="store_true", help="Disable phone IMU motion fusion (visual-only tracking)")
     parser.add_argument("--show-3d", action="store_true", help="Open interactive non-blocking Open3D 3D map window")
     parser.add_argument("--headless", action="store_true", help="Disable GUI windows (useful over SSH/automated runs)")
     parser.add_argument("--save-video", action="store_true", help="Record HUD preview video to output_dir/hud_preview.mp4")
@@ -97,8 +98,9 @@ def main() -> None:
     t_start = time.perf_counter()
 
     try:
-        for frame_id, frame_bgr, imu_delta in source.frames_with_imu():
+        for frame_id, frame_bgr, raw_imu_delta in source.frames_with_imu():
             t0 = time.perf_counter()
+            imu_delta = None if args.no_imu else raw_imu_delta
             rgb_u8, px_tensor = preprocess_bgr_frame(frame_bgr, estimator.image_size, estimator.mean, estimator.std)
             motion_rad_s = imu_delta.angular_speed_rad_s if (imu_delta is not None and imu_delta.valid) else 0.0
             depth_raw, depth_clean = estimator.predict(px_tensor, rgb_u8, motion_rad_s=motion_rad_s)

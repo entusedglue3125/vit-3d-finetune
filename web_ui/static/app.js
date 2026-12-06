@@ -30,6 +30,8 @@ const imgDepth = el("imgDepth");
 const rgbPlaceholder = el("rgbPlaceholder");
 const depthPlaceholder = el("depthPlaceholder");
 const depthRangeLabel = el("depthRangeLabel");
+const btnImuToggle = el("btnImuToggle");
+const imuDeck = el("imuDeck");
 const vioModeBadge = el("vioModeBadge");
 const horizonReticle = el("horizonReticle");
 const valRpy = el("valRpy");
@@ -54,6 +56,7 @@ const statOutput = el("statOutput");
 
 let appState = {
   mapping_active: false,
+  use_imu_fusion: true,
   source_connected: false,
   model_ready: false,
 };
@@ -421,6 +424,13 @@ btnFit2d.addEventListener("click", () => {
   draw2dMap();
 });
 
+function updateImuToggleUi(enabled) {
+  const on = Boolean(enabled);
+  btnImuToggle.classList.toggle("active", on);
+  btnImuToggle.textContent = on ? "IMU: ON" : "IMU: OFF";
+  imuDeck.classList.toggle("imu-disabled", !on);
+}
+
 // --- UI State Synchronization ---
 function applyState(st) {
   appState = { ...appState, ...st };
@@ -428,6 +438,9 @@ function applyState(st) {
   const active = Boolean(st.mapping_active);
   btnMapToggle.classList.toggle("is-mapping", active);
   mapToggleLabel.textContent = active ? "Stop Mapping" : "Start Mapping";
+  if (typeof st.use_imu_fusion === "boolean") {
+    updateImuToggleUi(st.use_imu_fusion);
+  }
 
   const phone = st.linked_phone;
   linkPill.classList.remove("status-linked", "status-mapping", "status-searching");
@@ -477,6 +490,10 @@ function applyTelemetry(t) {
     btnMapToggle.classList.toggle("is-mapping", active);
     mapToggleLabel.textContent = active ? "Stop Mapping" : "Start Mapping";
   }
+  if (typeof t.use_imu_fusion === "boolean") {
+    appState.use_imu_fusion = t.use_imu_fusion;
+    updateImuToggleUi(t.use_imu_fusion);
+  }
 
   if (t.rgb_b64) {
     imgRgb.src = `data:image/jpeg;base64,${t.rgb_b64}`;
@@ -510,14 +527,22 @@ function applyTelemetry(t) {
   }
 
   if (t.imu) {
-    const [r, p, y] = t.imu.rpy_deg || [0, 0, 0];
-    valRpy.textContent = `${r.toFixed(1)} / ${p.toFixed(1)} / ${y.toFixed(1)}`;
-    valGyro.textContent = `${(t.imu.ang_deg_s ?? 0).toFixed(1)} deg/s`;
-    valImuHz.textContent = t.imu.valid ? `${(t.imu.hz ?? 0).toFixed(0)} Hz (${t.imu.source})` : "Unavailable";
-    const [ax, ay, az] = t.imu.lin_acc || [0, 0, 0];
-    valAccel.textContent = `${ax.toFixed(2)}, ${ay.toFixed(2)}, ${az.toFixed(2)}`;
-    const pitchShift = Math.max(-18, Math.min(18, p * 0.4));
-    horizonReticle.setAttribute("transform", `translate(0, ${pitchShift.toFixed(1)}) rotate(${r.toFixed(1)}, 40, 40)`);
+    if (t.imu.enabled === false) {
+      valRpy.textContent = "Bypassed";
+      valGyro.textContent = "Bypassed";
+      valImuHz.textContent = "Disabled (Visual Only)";
+      valAccel.textContent = "Bypassed";
+      horizonReticle.setAttribute("transform", "translate(0, 0) rotate(0, 40, 40)");
+    } else {
+      const [r, p, y] = t.imu.rpy_deg || [0, 0, 0];
+      valRpy.textContent = `${r.toFixed(1)} / ${p.toFixed(1)} / ${y.toFixed(1)}`;
+      valGyro.textContent = `${(t.imu.ang_deg_s ?? 0).toFixed(1)} deg/s`;
+      valImuHz.textContent = t.imu.valid ? `${(t.imu.hz ?? 0).toFixed(0)} Hz (${t.imu.source})` : "Unavailable";
+      const [ax, ay, az] = t.imu.lin_acc || [0, 0, 0];
+      valAccel.textContent = `${ax.toFixed(2)}, ${ay.toFixed(2)}, ${az.toFixed(2)}`;
+      const pitchShift = Math.max(-18, Math.min(18, p * 0.4));
+      horizonReticle.setAttribute("transform", `translate(0, ${pitchShift.toFixed(1)}) rotate(${r.toFixed(1)}, 40, 40)`);
+    }
   }
 
   if (Array.isArray(t.traj_xyz)) {
@@ -625,6 +650,19 @@ btnMapToggle.addEventListener("click", async () => {
     showNotice(e.message, true);
   } finally {
     btnMapToggle.disabled = false;
+  }
+});
+
+btnImuToggle.addEventListener("click", async () => {
+  btnImuToggle.disabled = true;
+  try {
+    const next = !appState.use_imu_fusion;
+    const st = await apiPost("/api/imu/toggle", { enabled: next });
+    applyState(st);
+  } catch (e) {
+    showNotice(e.message, true);
+  } finally {
+    btnImuToggle.disabled = false;
   }
 });
 

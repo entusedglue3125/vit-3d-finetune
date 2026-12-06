@@ -49,6 +49,7 @@ def main() -> None:
     parser.add_argument("--output-root", type=str, default="live_slam_outputs", help="Directory for saved SLAM maps")
     parser.add_argument("--no-auto-connect", action="store_true", help="Do not auto-connect immediately on phone discovery")
     parser.add_argument("--auto-map", action="store_true", help="Start mapping automatically when phone connects")
+    parser.add_argument("--no-imu", action="store_true", help="Disable IMU motion fusion (run visual-only SLAM)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser window")
     args = parser.parse_args()
 
@@ -59,6 +60,7 @@ def main() -> None:
         output_root=args.output_root,
         auto_connect=not args.no_auto_connect,
         auto_map=args.auto_map,
+        use_imu=not args.no_imu,
     )
     app = create_studio_app(engine)
 

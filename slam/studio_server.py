@@ -81,6 +81,10 @@ class RemoteCommandRequest(BaseModel):
     source_port: int = 8080
 
 
+class ImuToggleRequest(BaseModel):
+    enabled: Optional[bool] = None
+
+
 class SlamStudioEngine:
     """Unified background engine for auto-linked VIO SLAM + 2D/3D WebSocket streaming."""
 
@@ -93,6 +97,7 @@ class SlamStudioEngine:
         auto_connect: bool = True,
         auto_map: bool = False,
         disable_model_load: bool = False,
+        use_imu: bool = True,
     ) -> None:
         self.config_path = config_path
         self.checkpoint_path = checkpoint_path
@@ -101,6 +106,7 @@ class SlamStudioEngine:
         self.auto_connect = bool(auto_connect)
         self.auto_map_on_connect = bool(auto_map)
         self.disable_model_load = bool(disable_model_load)
+        self.use_imu_fusion: bool = bool(use_imu)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -482,6 +488,15 @@ class SlamStudioEngine:
             daemon=True,
         ).start()
 
+    def set_imu_fusion(self, enabled: Optional[bool] = None) -> dict:
+        with self._lock:
+            new_val = (not self.use_imu_fusion) if enabled is None else bool(enabled)
+            if new_val and not self.use_imu_fusion and self.source is not None:
+                self.source.imu_fusion.reset_tracking_state()
+            self.use_imu_fusion = new_val
+        self._broadcast_state_async()
+        return self.get_state_dict()
+
     def get_state_dict(self) -> dict:
         with self._lock:
             kfs = self._synced_kfs
@@ -496,6 +511,7 @@ class SlamStudioEngine:
                 "preset": self.current_preset,
                 "rotate": self.current_rotate,
                 "mapping_active": self.mapping_active,
+                "use_imu_fusion": self.use_imu_fusion,
                 "status": self.status_label,
                 "keyframes": kfs,
                 "loops": loops,
@@ -540,6 +556,7 @@ class SlamStudioEngine:
                         trk = self.tracker
                         mp = self.mapper
                         active = self.mapping_active
+                        imu_enabled = self.use_imu_fusion
 
                     t0 = time.perf_counter()
                     if est is None:
@@ -554,7 +571,8 @@ class SlamStudioEngine:
                                 rgb_bgr=rgb_crop,
                                 depth_raw=None,
                                 tracked_pts=np.empty((0, 2)),
-                                imu_delta=imu_delta,
+                                imu_delta=imu_delta if imu_enabled else None,
+                                imu_enabled=imu_enabled,
                                 pose=np.eye(4),
                                 traj_poses=[],
                                 pcd=None,
@@ -569,13 +587,14 @@ class SlamStudioEngine:
                         time.sleep(0.03)
                         continue
 
+                    active_imu = imu_delta if imu_enabled else None
                     rgb_u8, px_tensor = preprocess_bgr_frame(frame_bgr, est.image_size, est.mean, est.std)
-                    motion_rad_s = imu_delta.angular_speed_rad_s if (imu_delta and imu_delta.valid) else 0.0
+                    motion_rad_s = active_imu.angular_speed_rad_s if (active_imu and active_imu.valid) else 0.0
                     depth_raw, depth_clean = est.predict(px_tensor, rgb_u8, motion_rad_s=motion_rad_s)
 
                     cloud_updated = False
                     if active and trk is not None and mp is not None:
-                        _, kf_added, loop_closed, status = trk.step(frame_id, rgb_u8, depth_clean, imu_delta=imu_delta)
+                        _, kf_added, loop_closed, status = trk.step(frame_id, rgb_u8, depth_clean, imu_delta=active_imu)
                         if loop_closed:
                             pcd = mp.rebuild_from_keyframes(trk.keyframes)
                             cloud_updated = True
@@ -594,7 +613,7 @@ class SlamStudioEngine:
                             self.status_label = status
                     else:
                         status = "STANDBY"
-                        mode = "VIO_READY" if (imu_delta and imu_delta.valid) else "PREVIEW"
+                        mode = "VISUAL_ONLY" if not imu_enabled else ("VIO_READY" if (active_imu and active_imu.valid) else "PREVIEW")
                         pose = trk.T_w_c if trk else np.eye(4)
                         traj = trk.trajectory_poses if trk else []
                         pcd = mp.cached_pcd if mp else None
@@ -617,7 +636,8 @@ class SlamStudioEngine:
                             rgb_bgr=rgb_bgr,
                             depth_raw=depth_raw,
                             tracked_pts=tracked_pts,
-                            imu_delta=imu_delta,
+                            imu_delta=active_imu,
+                            imu_enabled=imu_enabled,
                             pose=pose,
                             traj_poses=traj,
                             pcd=pcd,
@@ -654,6 +674,7 @@ class SlamStudioEngine:
         mode: str,
         mapping_active: bool,
         cloud_updated: bool,
+        imu_enabled: bool = True,
     ) -> None:
         rgb_vis = rgb_bgr.copy()
         s = 320
@@ -690,17 +711,19 @@ class SlamStudioEngine:
 
         traj_xyz = [[round(float(p[0, 3]), 4), round(float(p[1, 3]), 4), round(float(p[2, 3]), 4)] for p in traj_poses[-800:]]
         imu_dict = {
-            "valid": bool(imu_delta and imu_delta.valid),
-            "hz": round(float(imu_delta.imu_hz), 1) if imu_delta else 0.0,
-            "ang_deg_s": round(math.degrees(imu_delta.angular_speed_rad_s), 1) if imu_delta else 0.0,
-            "rpy_deg": [round(v, 1) for v in imu_delta.rpy_deg] if imu_delta else [0.0, 0.0, 0.0],
-            "lin_acc": [round(float(v), 2) for v in imu_delta.lin_acc_cam] if imu_delta else [0.0, 0.0, 0.0],
-            "gravity": [round(float(v), 2) for v in imu_delta.gravity_cam] if imu_delta else [0.0, -9.81, 0.0],
-            "source": imu_delta.source if imu_delta else "none",
+            "enabled": imu_enabled,
+            "valid": bool(imu_enabled and imu_delta and imu_delta.valid),
+            "hz": round(float(imu_delta.imu_hz), 1) if (imu_enabled and imu_delta) else 0.0,
+            "ang_deg_s": round(math.degrees(imu_delta.angular_speed_rad_s), 1) if (imu_enabled and imu_delta) else 0.0,
+            "rpy_deg": [round(v, 1) for v in imu_delta.rpy_deg] if (imu_enabled and imu_delta) else [0.0, 0.0, 0.0],
+            "lin_acc": [round(float(v), 2) for v in imu_delta.lin_acc_cam] if (imu_enabled and imu_delta) else [0.0, 0.0, 0.0],
+            "gravity": [round(float(v), 2) for v in imu_delta.gravity_cam] if (imu_enabled and imu_delta) else [0.0, -9.81, 0.0],
+            "source": "disabled" if not imu_enabled else (imu_delta.source if imu_delta else "none"),
         }
         payload = {
             "type": "telemetry",
             "mapping_active": mapping_active,
+            "use_imu_fusion": imu_enabled,
             "status": status,
             "tracking_mode": mode,
             "fps": round(fps, 1),
@@ -836,6 +859,11 @@ def create_studio_app(engine: SlamStudioEngine) -> FastAPI:
     @app.post("/api/remote/command")
     async def api_remote_command(req: RemoteCommandRequest) -> dict:
         return engine.handle_remote_http_command(req)
+
+    @app.post("/api/imu/toggle")
+    async def api_imu_toggle(req: Optional[ImuToggleRequest] = None) -> dict:
+        enabled = req.enabled if req is not None else None
+        return engine.set_imu_fusion(enabled)
 
     @app.websocket("/ws/stream")
     async def ws_stream(ws: WebSocket) -> None:

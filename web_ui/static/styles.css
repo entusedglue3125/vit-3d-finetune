@@ -424,6 +424,11 @@ select:focus-visible {
   border: 1px solid var(--border);
   border-radius: 6px;
   align-items: center;
+  transition: opacity 150ms ease-out;
+}
+
+.imu-deck.imu-disabled {
+  opacity: 0.55;
 }
 
 .horizon-box {

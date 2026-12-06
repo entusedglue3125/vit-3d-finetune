@@ -300,6 +300,39 @@ class TestSlamStudioE2E(unittest.TestCase):
                 rem_res = json.loads(r.read().decode("utf-8"))
             self.assertTrue(rem_res.get("mapping_active"))
 
+            # 4b. Test disabling IMU fusion via /api/imu/toggle -> falls back cleanly to VISUAL tracking
+            req_imu_off = urllib.request.Request(
+                f"{base}/api/imu/toggle",
+                data=json.dumps({"enabled": False}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with opener.open(req_imu_off, timeout=3.0) as r:
+                imu_off_res = json.loads(r.read().decode("utf-8"))
+            self.assertFalse(imu_off_res.get("use_imu_fusion"))
+
+            t_wait = time.time() + 4.0
+            visual_ok = False
+            while time.time() < t_wait:
+                with engine._lock:
+                    cur_t = dict(engine._latest_telemetry)
+                if cur_t.get("use_imu_fusion") is False and cur_t.get("tracking_mode") == "VISUAL" and cur_t.get("imu", {}).get("source") == "disabled":
+                    visual_ok = True
+                    break
+                time.sleep(0.08)
+            self.assertTrue(visual_ok, f"Expected VISUAL tracking when IMU disabled, got {cur_t}")
+
+            # Toggle IMU fusion back ON cleanly
+            req_imu_on = urllib.request.Request(
+                f"{base}/api/imu/toggle",
+                data=json.dumps({"enabled": True}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with opener.open(req_imu_on, timeout=3.0) as r:
+                imu_on_res = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(imu_on_res.get("use_imu_fusion"))
+
             # 5. Load existing saved webcam_test map + verify WebSocket JSON & binary stream
             st_loaded = engine.load_saved_map(os.path.join(out_root, os.path.basename(stop_res["last_saved_dir"])))
             self.assertIn("VIEWING_SAVED", st_loaded.get("status", ""))
