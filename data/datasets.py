@@ -53,7 +53,7 @@ class BaseRGBDDataset(Dataset, ABC):
         self.scale_range: Optional[Tuple[float, float]] = None
         if self.augment and scale_range is not None and len(scale_range) == 2:
             s_min, s_max = float(scale_range[0]), float(scale_range[1])
-            if 0.2 <= s_min <= s_max <= 1.0:
+            if 0.2 <= s_min <= s_max <= 2.0:
                 self.scale_range = (s_min, s_max)
         self.scale_prob = float(scale_prob)
         self.color_jitter = None
@@ -93,22 +93,34 @@ class BaseRGBDDataset(Dataset, ABC):
         if self.scale_range is not None and torch.rand(1).item() < self.scale_prob:
             s_min, s_max = self.scale_range
             scale = float(torch.empty(1).uniform_(s_min, s_max).item())
-        crop_side = max(32, min(base_side, int(round(base_side * scale))))
+        crop_side = max(32, int(round(base_side * scale)))
         actual_scale = crop_side / float(base_side)
 
-        if self.random_crop:
-            max_left = w - crop_side
-            max_top = h - crop_side
-            left = int(torch.randint(0, max_left + 1, (1,)).item()) if max_left > 0 else 0
-            top = int(torch.randint(0, max_top + 1, (1,)).item()) if max_top > 0 else 0
+        def _span_and_pad(dim_size: int) -> Tuple[int, int, int, int]:
+            if dim_size >= crop_side:
+                extra = dim_size - crop_side
+                off = int(torch.randint(0, extra + 1, (1,)).item()) if (self.random_crop and extra > 0) else extra // 2
+                return off, crop_side, 0, 0
+            extra = crop_side - dim_size
+            pad_a = int(torch.randint(0, extra + 1, (1,)).item()) if (self.random_crop and extra > 0) else extra // 2
+            return 0, dim_size, pad_a, extra - pad_a
+
+        left, take_w, pad_l, pad_r = _span_and_pad(w)
+        top, take_h, pad_t, pad_b = _span_and_pad(h)
+
+        if pad_l == 0 and pad_r == 0 and pad_t == 0 and pad_b == 0:
+            rgb_crop = rgb_pil.crop((left, top, left + crop_side, top + crop_side))
+            depth_crop = depth_m[top : top + crop_side, left : left + crop_side]
         else:
-            left = (w - crop_side) // 2
-            top = (h - crop_side) // 2
+            rgb_np = np.asarray(rgb_pil)[top : top + take_h, left : left + take_w]
+            depth_sub = depth_m[top : top + take_h, left : left + take_w]
+            rgb_padded = cv2.copyMakeBorder(rgb_np, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+            rgb_crop = Image.fromarray(rgb_padded)
+            depth_crop = cv2.copyMakeBorder(
+                depth_sub, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_CONSTANT, value=0.0
+            )
 
-        rgb_crop = rgb_pil.crop((left, top, left + crop_side, top + crop_side))
         rgb_resized = rgb_crop.resize((self.image_size, self.image_size), Image.Resampling.BILINEAR)
-
-        depth_crop = depth_m[top : top + crop_side, left : left + crop_side]
         depth_resized = cv2.resize(
             depth_crop, (self.image_size, self.image_size), interpolation=cv2.INTER_NEAREST
         )
