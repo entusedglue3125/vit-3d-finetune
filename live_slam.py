@@ -97,12 +97,13 @@ def main() -> None:
     t_start = time.perf_counter()
 
     try:
-        for frame_id, frame_bgr in source.frames():
+        for frame_id, frame_bgr, imu_delta in source.frames_with_imu():
             t0 = time.perf_counter()
             rgb_u8, px_tensor = preprocess_bgr_frame(frame_bgr, estimator.image_size, estimator.mean, estimator.std)
-            depth_raw, depth_clean = estimator.predict(px_tensor, rgb_u8)
+            motion_rad_s = imu_delta.angular_speed_rad_s if (imu_delta is not None and imu_delta.valid) else 0.0
+            depth_raw, depth_clean = estimator.predict(px_tensor, rgb_u8, motion_rad_s=motion_rad_s)
 
-            _, kf_added, loop_closed, status = tracker.step(frame_id, rgb_u8, depth_clean)
+            _, kf_added, loop_closed, status = tracker.step(frame_id, rgb_u8, depth_clean, imu_delta=imu_delta)
             if loop_closed:
                 pcd = mapper.rebuild_from_keyframes(tracker.keyframes)
             elif kf_added:
@@ -131,6 +132,7 @@ def main() -> None:
                 break
             if action == "reset":
                 estimator.reset_temporal()
+                source.imu_fusion.reset_tracking_state()
                 tracker.reset()
                 mapper.reset()
                 print("[Live SLAM] Map & trajectory reset.")

@@ -1,3 +1,4 @@
+import math
 from typing import Optional, Sequence, Tuple
 
 import cv2
@@ -48,7 +49,10 @@ class ViTDepthEstimator:
 
     @torch.inference_mode()
     def predict(
-        self, pixel_tensor: torch.Tensor, rgb_u8: np.ndarray
+        self,
+        pixel_tensor: torch.Tensor,
+        rgb_u8: np.ndarray,
+        motion_rad_s: float = 0.0,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Predict raw metric depth [H,W] (meters) and boundary-filtered clean depth [H,W]."""
         px = pixel_tensor.to(self.device, non_blocking=True)
@@ -57,10 +61,14 @@ class ViTDepthEstimator:
         depth = pred[0, 0].float().cpu().numpy()
 
         gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY).astype(np.float32)
-        if self.ema_alpha > 0.0 and self._prev_depth is not None and self._prev_gray is not None:
+        eff_alpha = self.ema_alpha
+        if motion_rad_s > 0.0:
+            # Suppress temporal depth trailing when IMU reports fast rotation
+            eff_alpha = eff_alpha * math.exp(-((float(motion_rad_s) / 0.45) ** 2))
+        if eff_alpha > 0.02 and self._prev_depth is not None and self._prev_gray is not None:
             # Blend temporally only on static pixels so camera panning never ghosts depth
             diff = np.abs(gray - self._prev_gray) / 18.0
-            static_w = np.exp(-diff * diff) * self.ema_alpha
+            static_w = np.exp(-diff * diff) * eff_alpha
             depth = (1.0 - static_w) * depth + static_w * self._prev_depth
 
         self._prev_depth = depth

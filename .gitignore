@@ -10,3 +10,5 @@ __pycache__/
 mobile_cam_apk/.gradle/
 mobile_cam_apk/**/build/
 mobile_cam_apk/local.properties
+.impeccable/review/
+live_slam_outputs/session_*/

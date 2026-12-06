@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ViT SLAM Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <svg class="icon-brand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z" />
+          <path d="M12 12l8-4.5M12 12v9M12 12L4 7.5" />
+        </svg>
+        <h1 class="app-title">ViT SLAM Studio</h1>
+        <span id="linkPill" class="status-pill status-searching">
+          <span class="dot"></span>
+          <span id="linkLabel">Searching for phone APK</span>
+        </span>
+      </div>
+
+      <div class="source-controls">
+        <div class="input-group">
+          <input id="sourceInput" type="text" placeholder="Auto (Phone Wi-Fi / ADB) or http://ip:8080/video" aria-label="Video source" />
+          <select id="rotateSelect" aria-label="Frame rotation">
+            <option value="0">0 deg</option>
+            <option value="90">90 deg</option>
+            <option value="180">180 deg</option>
+            <option value="270">270 deg</option>
+          </select>
+        </div>
+
+        <button id="btnScan" class="btn btn-secondary" type="button" title="Scan Wi-Fi and USB ADB for ViT SLAM Cam">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4.5 12a7.5 7.5 0 0 1 13.5-4.5M19.5 12a7.5 7.5 0 0 1-13.5 4.5"/><path d="M18 3v4.5h-4.5M6 21v-4.5h4.5"/></svg>
+          <span>Scan Phone</span>
+        </button>
+
+        <button id="btnConnect" class="btn btn-secondary" type="button">
+          <span>Connect</span>
+        </button>
+
+        <button id="btnWebcam" class="btn btn-ghost" type="button" title="Use local PC webcam (0)">
+          <span>Webcam</span>
+        </button>
+
+        <select id="savedMapsSelect" class="map-select" aria-label="Load saved 3D map">
+          <option value="">Load saved map...</option>
+        </select>
+      </div>
+
+      <div class="mapping-actions">
+        <button id="btnMapToggle" class="btn btn-primary" type="button">
+          <span class="record-dot"></span>
+          <span id="mapToggleLabel">Start Mapping</span>
+        </button>
+        <button id="btnReset" class="btn btn-secondary" type="button">Reset</button>
+        <button id="btnSave" class="btn btn-secondary" type="button">Save PLY</button>
+      </div>
+    </header>
+
+    <div id="alertBanner" class="alert-banner hidden" role="status">
+      <span id="alertText"></span>
+      <button id="btnCloseAlert" class="btn-icon" type="button" aria-label="Dismiss notice">Close</button>
+    </div>
+
+    <main class="workbench">
+      <section class="panel-2d" aria-label="2D floor map and live sensor feeds">
+        <div class="section-header">
+          <h2>2D Floor Map</h2>
+          <div class="panel-tools">
+            <span id="map2dScale" class="mono-meta">4.0 m grid</span>
+            <button id="btnFit2d" class="btn-chip" type="button">Auto-fit</button>
+          </div>
+        </div>
+
+        <div class="map2d-wrap">
+          <canvas id="canvas2d" width="480" height="360"></canvas>
+          <div id="map2dEmpty" class="canvas-empty">
+            No mapped trajectory yet. Connect your phone app or load a saved scan to inspect the 2D floor projection.
+          </div>
+        </div>
+
+        <div class="section-header">
+          <h2>Camera &amp; Metric Depth</h2>
+          <span id="depthRangeLabel" class="mono-meta">Depth 0.0-4.0 m</span>
+        </div>
+
+        <div class="feed-pair">
+          <figure class="feed-frame">
+            <img id="imgRgb" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E" alt="Live camera frame with tracked features" />
+            <div id="rgbPlaceholder" class="feed-placeholder">No camera signal</div>
+          </figure>
+          <figure class="feed-frame">
+            <img id="imgDepth" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E" alt="ViT metric depth heatmap" />
+            <div id="depthPlaceholder" class="feed-placeholder">Depth inactive</div>
+          </figure>
+        </div>
+
+        <div class="section-header">
+          <h2>Phone Motion &amp; IMU Fusion</h2>
+          <span id="vioModeBadge" class="mode-tag">PREVIEW</span>
+        </div>
+
+        <div class="imu-deck">
+          <div class="horizon-box" aria-hidden="true">
+            <svg id="horizonSvg" viewBox="0 0 80 80">
+              <circle cx="40" cy="40" r="34" fill="#0b0f15" stroke="#283546" stroke-width="1.5" />
+              <g id="horizonReticle">
+                <line x1="12" y1="40" x2="68" y2="40" stroke="#2dd4bf" stroke-width="1.5" />
+                <line x1="40" y1="24" x2="40" y2="40" stroke="#2dd4bf" stroke-width="1.2" opacity="0.65" />
+              </g>
+              <circle cx="40" cy="40" r="3" fill="#e6edf3" />
+            </svg>
+          </div>
+
+          <dl class="imu-metrics">
+            <div class="metric-cell">
+              <dt>R / P / Y (deg)</dt>
+              <dd id="valRpy" class="mono-val">0.0 / 0.0 / 0.0</dd>
+            </div>
+            <div class="metric-cell">
+              <dt>Gyro Rate</dt>
+              <dd id="valGyro" class="mono-val">0.0 deg/s</dd>
+            </div>
+            <div class="metric-cell">
+              <dt>IMU Stream</dt>
+              <dd id="valImuHz" class="mono-val">0 Hz (none)</dd>
+            </div>
+            <div class="metric-cell">
+              <dt>Lin Accel (m/s²)</dt>
+              <dd id="valAccel" class="mono-val">0.00, 0.00, 0.00</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
+
+      <section class="panel-3d" aria-label="3D spatial reconstruction viewport">
+        <div class="viewport-header">
+          <div class="viewport-title-row">
+            <h2>3D Spatial Reconstruction</h2>
+            <span id="slamStatusTag" class="mode-tag">DISCONNECTED</span>
+          </div>
+
+          <div class="viewport-controls">
+            <button id="btnViewPersp" class="btn-chip active" type="button">3D Orbit</button>
+            <button id="btnViewTop" class="btn-chip" type="button">Top-Down</button>
+            <button id="btnViewFollow" class="btn-chip" type="button">Follow Cam</button>
+            <label class="size-control">
+              <span>Pt</span>
+              <input id="ptSizeSlider" type="range" min="1" max="8" step="0.5" value="2.5" />
+            </label>
+          </div>
+        </div>
+
+        <div id="viewport3d" class="viewport-canvas-wrap">
+          <div id="empty3dOverlay" class="empty-3d">
+            <p class="empty-heading">Ready for live VIO mapping or saved scan review</p>
+            <p class="empty-body">Open ViT SLAM Cam on your phone to link automatically, or inspect an existing 3D map right away.</p>
+            <div class="empty-actions">
+              <button id="btnQuickWebcamMap" class="btn btn-secondary" type="button">Load Webcam Test Map</button>
+              <button id="btnQuickScan" class="btn btn-primary" type="button">Scan for Phone</button>
+            </div>
+          </div>
+        </div>
+
+        <footer class="telemetry-bar">
+          <div class="stat-item">
+            <span class="stat-label">Points</span>
+            <span id="statPoints" class="mono-val">0</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Keyframes</span>
+            <span id="statKfs" class="mono-val">0</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Loop Closures</span>
+            <span id="statLoops" class="mono-val">0</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">Pipeline Speed</span>
+            <span id="statFps" class="mono-val">0.0 FPS</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">ViT Depth Model</span>
+            <span id="statModel" class="mono-val">Loading...</span>
+          </div>
+          <div class="stat-item stat-wide">
+            <span class="stat-label">Active Output</span>
+            <span id="statOutput" class="mono-val">—</span>
+          </div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

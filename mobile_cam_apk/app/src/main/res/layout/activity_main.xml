@@ -2,7 +2,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#0F1117"
+    android:background="#0D1117"
     android:orientation="vertical">
 
     <FrameLayout
@@ -15,33 +15,51 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
-        <TextView
-            android:id="@+id/statusBadge"
-            android:layout_width="wrap_content"
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_gravity="top|start"
-            android:layout_margin="14dp"
-            android:background="#AA141820"
-            android:paddingHorizontal="10dp"
-            android:paddingVertical="6dp"
-            android:text="Initializing..."
-            android:textColor="#66FF99"
-            android:textSize="13sp"
-            android:textStyle="bold" />
+            android:layout_gravity="top"
+            android:orientation="vertical"
+            android:padding="12dp">
+
+            <TextView
+                android:id="@+id/statusBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="#CC12171F"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="6dp"
+                android:text="Initializing..."
+                android:textColor="#2DD4BF"
+                android:textSize="13sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/pcLinkBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:background="#CC12171F"
+                android:paddingHorizontal="10dp"
+                android:paddingVertical="5dp"
+                android:text="PC Studio: Searching (UDP/ADB) | IMU: ..."
+                android:textColor="#E2E8F0"
+                android:textSize="12sp" />
+        </LinearLayout>
     </FrameLayout>
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="#161922"
+        android:background="#151B23"
         android:orientation="vertical"
         android:padding="14dp">
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="STREAM URL (Open on PC in live_slam.py or Browser)"
-            android:textColor="#9AA4B2"
+            android:text="Stream &amp; Motion Endpoint (Auto-discovered by PC Studio)"
+            android:textColor="#94A3B8"
             android:textSize="11sp"
             android:textStyle="bold" />
 
@@ -50,12 +68,12 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:background="#0C0E13"
+            android:background="#0D1117"
             android:padding="10dp"
             android:text="http://0.0.0.0:8080/video"
-            android:textColor="#4FD1C5"
+            android:textColor="#2DD4BF"
             android:textIsSelectable="true"
-            android:textSize="15sp"
+            android:textSize="14sp"
             android:typeface="monospace" />
 
         <TextView
@@ -63,7 +81,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:text="Clients: 0 | Resolution: 640x480 | 0.0 FPS"
+            android:text="Clients: 0 | 640x480 | 0.0 FPS | IMU: 0 Hz"
             android:textColor="#CBD5E1"
             android:textSize="12sp" />
 
@@ -71,6 +89,35 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnRemoteMap"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:layout_weight="2"
+                android:backgroundTint="#1E293B"
+                android:text="Remote Mapping: OFF"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/btnRemoteReset"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:backgroundTint="#334155"
+                android:text="Reset Map"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
             android:orientation="horizontal">
 
             <Button

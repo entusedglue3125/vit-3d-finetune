@@ -2,7 +2,9 @@ package com.vitslam.camstream
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.graphics.Matrix
 import android.os.Bundle
 import android.os.Handler
@@ -21,6 +23,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -28,13 +31,17 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
     private lateinit var statusBadge: TextView
+    private lateinit var pcLinkBadge: TextView
     private lateinit var urlText: TextView
     private lateinit var infoText: TextView
+    private lateinit var btnRemoteMap: Button
+    private lateinit var btnRemoteReset: Button
     private lateinit var btnToggleStream: Button
     private lateinit var btnSwitchCam: Button
     private lateinit var btnResolution: Button
 
-    private val server = MjpegServer(PORT)
+    private lateinit var imuStreamer: ImuMotionStreamer
+    private lateinit var server: MjpegServer
     private lateinit var cameraExecutor: ExecutorService
     private val uiHandler = Handler(Looper.getMainLooper())
 
@@ -61,10 +68,11 @@ class MainActivity : AppCompatActivity() {
 
     private val uiTicker = object : Runnable {
         override fun run() {
-            currentFps = framesSinceTick * 1.0
+            currentFps = framesSinceTick * 2.0
             framesSinceTick = 0
+            server.cameraFps = currentFps
             refreshUiLabels()
-            uiHandler.postDelayed(this, 1000L)
+            uiHandler.postDelayed(this, 500L)
         }
     }
 
@@ -75,16 +83,36 @@ class MainActivity : AppCompatActivity() {
 
         previewView = findViewById(R.id.previewView)
         statusBadge = findViewById(R.id.statusBadge)
+        pcLinkBadge = findViewById(R.id.pcLinkBadge)
         urlText = findViewById(R.id.urlText)
         infoText = findViewById(R.id.infoText)
+        btnRemoteMap = findViewById(R.id.btnRemoteMap)
+        btnRemoteReset = findViewById(R.id.btnRemoteReset)
         btnToggleStream = findViewById(R.id.btnToggleStream)
         btnSwitchCam = findViewById(R.id.btnSwitchCam)
         btnResolution = findViewById(R.id.btnResolution)
 
+        imuStreamer = ImuMotionStreamer(this)
+        server = MjpegServer(imuStreamer, PORT)
+        server.onStateChanged = {
+            runOnUiThread { refreshUiLabels() }
+        }
         cameraExecutor = Executors.newSingleThreadExecutor()
+
+        btnRemoteMap.setOnClickListener {
+            val next = !server.remoteMappingRequested
+            server.triggerRemoteMapping(next)
+            refreshUiLabels()
+        }
+
+        btnRemoteReset.setOnClickListener {
+            server.triggerRemoteReset()
+            refreshUiLabels()
+        }
 
         btnToggleStream.setOnClickListener {
             streamEnabled = !streamEnabled
+            server.streamEnabled = streamEnabled
             if (streamEnabled) {
                 server.start()
                 btnToggleStream.text = "Stop Stream"
@@ -97,6 +125,7 @@ class MainActivity : AppCompatActivity() {
 
         btnSwitchCam.setOnClickListener {
             useBackCamera = !useBackCamera
+            server.cameraFacing = if (useBackCamera) "back" else "front"
             btnSwitchCam.text = if (useBackCamera) "Back Cam" else "Front Cam"
             bindCamera()
         }
@@ -114,10 +143,11 @@ class MainActivity : AppCompatActivity() {
         } else {
             permLauncher.launch(Manifest.permission.CAMERA)
         }
-        uiHandler.postDelayed(uiTicker, 1000L)
+        uiHandler.postDelayed(uiTicker, 500L)
     }
 
     private fun startCameraAndServer() {
+        imuStreamer.start()
         if (streamEnabled) server.start()
         bindCamera()
         refreshUiLabels()
@@ -133,6 +163,7 @@ class MainActivity : AppCompatActivity() {
                 .build()
                 .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
+            @Suppress("DEPRECATION")
             val analysis = ImageAnalysis.Builder()
                 .setTargetResolution(targetSize)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -160,8 +191,9 @@ class MainActivity : AppCompatActivity() {
     private fun processFrame(image: ImageProxy) {
         try {
             if (!streamEnabled || !server.isRunning) return
-            val rawBmp = image.toBitmap()
+            val tsNs = image.imageInfo.timestamp
             val rotDeg = image.imageInfo.rotationDegrees
+            val rawBmp = image.toBitmap()
             val upright = if (rotDeg != 0) {
                 val m = Matrix().apply { postRotate(rotDeg.toFloat()) }
                 val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, false)
@@ -170,11 +202,18 @@ class MainActivity : AppCompatActivity() {
             } else {
                 rawBmp
             }
-            lastFrameDims = "${upright.width}x${upright.height}"
+            val dims = "${upright.width}x${upright.height}"
+            lastFrameDims = dims
+            server.resolutionLabel = dims
             val baos = ByteArrayOutputStream(32 * 1024)
             upright.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, baos)
             upright.recycle()
-            server.updateFrame(baos.toByteArray())
+            server.updateFrame(
+                jpegBytes = baos.toByteArray(),
+                timestampNs = tsNs,
+                rotDeg = rotDeg,
+                facing = if (useBackCamera) "back" else "front",
+            )
             framesSinceTick++
         } finally {
             image.close()
@@ -190,12 +229,47 @@ class MainActivity : AppCompatActivity() {
         } else {
             "PAUSED"
         }
-        infoText.text = "Clients: ${server.connectedClients} | Stream: $lastFrameDims | %.1f FPS".format(currentFps)
+
+        val imuRate = String.format(Locale.US, "%.0f", imuStreamer.currentHz)
+        val imuTag = if (imuStreamer.isAvailable) "IMU $imuRate Hz" else "No IMU"
+        infoText.text = String.format(
+            Locale.US,
+            "Clients: %d | %s | %.1f FPS | %s",
+            server.connectedClients,
+            lastFrameDims,
+            currentFps,
+            imuTag,
+        )
+
+        val linked = server.isPcLinked
+        val mappingActive = server.pcMappingActive
+        pcLinkBadge.text = if (linked) {
+            val mapStr = if (mappingActive) "MAPPING ${server.pcStatus}" else "STANDBY"
+            "PC Linked | $mapStr | KFs: ${server.pcKeyframes} | Pts: ${server.pcPoints} | $imuTag"
+        } else {
+            "PC Studio: Auto-discovering (UDP/ADB) | $imuTag"
+        }
+        pcLinkBadge.setTextColor(
+            Color.parseColor(
+                when {
+                    mappingActive -> "#34D399"
+                    linked -> "#2DD4BF"
+                    else -> "#E2E8F0"
+                }
+            )
+        )
+
+        val mapOn = server.remoteMappingRequested
+        btnRemoteMap.text = if (mapOn) "Remote Mapping: ON" else "Remote Mapping: OFF"
+        btnRemoteMap.backgroundTintList = ColorStateList.valueOf(
+            Color.parseColor(if (mapOn) "#0F766E" else "#1E293B")
+        )
     }
 
     override fun onDestroy() {
         super.onDestroy()
         uiHandler.removeCallbacks(uiTicker)
+        imuStreamer.stop()
         server.stop()
         cameraExecutor.shutdown()
     }

@@ -5,6 +5,12 @@ import cv2
 import numpy as np
 import open3d as o3d
 
+from slam.imu_fusion import (
+    ImuFrameDelta,
+    compute_gravity_alignment_rotation,
+    so3_exp,
+)
+
 
 @dataclass
 class Keyframe:
@@ -50,6 +56,20 @@ def _rotation_angle_deg(R: np.ndarray) -> float:
     return float(np.degrees(np.arccos(np.clip((np.trace(R) - 1.0) * 0.5, -1.0, 1.0))))
 
 
+def _so3_log(R: np.ndarray) -> np.ndarray:
+    """Logarithm map on SO(3) returning axis-angle vector [3]."""
+    trace = float(np.trace(R))
+    cos_t = np.clip((trace - 1.0) * 0.5, -1.0, 1.0)
+    theta = float(np.arccos(cos_t))
+    vee = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]], dtype=np.float64)
+    if theta < 1e-5:
+        return 0.5 * vee
+    sin_t = float(np.sin(theta))
+    if abs(sin_t) < 1e-5:
+        return np.zeros(3, dtype=np.float64)
+    return (theta / (2.0 * sin_t)) * vee
+
+
 class HybridRGBDSLAMTracker:
     """Hybrid KLT+ORB PnP-RANSAC tracker + Point-to-Plane ICP + ORB Loop Closure PoseGraph."""
 
@@ -63,6 +83,7 @@ class HybridRGBDSLAMTracker:
         enable_loop_closure: bool = True,
         kf_min_trans: float = 0.14,
         kf_min_rot_deg: float = 7.5,
+        gravity_align: bool = True,
     ) -> None:
         self.img_size = int(img_size)
         self.fx = float(fx)
@@ -73,9 +94,11 @@ class HybridRGBDSLAMTracker:
             [[self.fx, 0.0, self.cx], [0.0, self.fy, self.cy], [0.0, 0.0, 1.0]],
             dtype=np.float64,
         )
+        self.K_inv = np.linalg.inv(self.K)
         self.enable_loop_closure = bool(enable_loop_closure)
         self.kf_min_trans = float(kf_min_trans)
         self.kf_min_rot_deg = float(kf_min_rot_deg)
+        self.gravity_align = bool(gravity_align)
 
         self.orb = cv2.ORB_create(nfeatures=500, fastThreshold=12)
         self.matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
@@ -87,6 +110,7 @@ class HybridRGBDSLAMTracker:
         self.active_kf_idx: int = -1
         self.T_w_c: np.ndarray = np.eye(4, dtype=np.float64)
         self.T_kf_cur: np.ndarray = np.eye(4, dtype=np.float64)
+        self._vel_w: np.ndarray = np.zeros(3, dtype=np.float64)
         self.prev_gray: Optional[np.ndarray] = None
         self.klt_prev_pts: Optional[np.ndarray] = None
         self.klt_kf_P3d: Optional[np.ndarray] = None
@@ -94,6 +118,7 @@ class HybridRGBDSLAMTracker:
         self.loop_closures_count: int = 0
         self.last_tracked_pts: np.ndarray = np.empty((0, 2), dtype=np.float32)
         self.status: str = "INIT"
+        self.tracking_mode: str = "VISUAL"
 
     def reset(self) -> None:
         self.keyframes.clear()
@@ -102,6 +127,7 @@ class HybridRGBDSLAMTracker:
         self.active_kf_idx = -1
         self.T_w_c = np.eye(4, dtype=np.float64)
         self.T_kf_cur = np.eye(4, dtype=np.float64)
+        self._vel_w = np.zeros(3, dtype=np.float64)
         self.prev_gray = None
         self.klt_prev_pts = None
         self.klt_kf_P3d = None
@@ -109,6 +135,25 @@ class HybridRGBDSLAMTracker:
         self.loop_closures_count = 0
         self.last_tracked_pts = np.empty((0, 2), dtype=np.float32)
         self.status = "INIT"
+        self.tracking_mode = "VISUAL"
+
+    def _predict_klt_init(self, pts: np.ndarray, dR_cam: np.ndarray) -> Optional[np.ndarray]:
+        """Predict pixel locations of prior points using pure-rotation IMU homography."""
+        if _rotation_angle_deg(dR_cam) < 0.25:
+            return None
+        H = self.K @ dR_cam.T @ self.K_inv
+        uv = pts.reshape(-1, 2)
+        hom = np.column_stack([uv, np.ones(len(uv), dtype=np.float64)])
+        proj = (H @ hom.T).T
+        z = proj[:, 2]
+        if np.any(np.abs(z) < 1e-4):
+            return None
+        pred_uv = proj[:, :2] / z[:, None]
+        if not np.all(np.isfinite(pred_uv)):
+            return None
+        pred_uv[:, 0] = np.clip(pred_uv[:, 0], 0.0, float(self.img_size - 1))
+        pred_uv[:, 1] = np.clip(pred_uv[:, 1], 0.0, float(self.img_size - 1))
+        return np.ascontiguousarray(pred_uv, dtype=np.float32).reshape(-1, 1, 2)
 
     def _lift_uv(self, uv: np.ndarray, depth_clean: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         h, w = depth_clean.shape
@@ -294,27 +339,46 @@ class HybridRGBDSLAMTracker:
         return True
 
     def step(
-        self, frame_id: int, rgb_u8: np.ndarray, depth_clean: np.ndarray
+        self,
+        frame_id: int,
+        rgb_u8: np.ndarray,
+        depth_clean: np.ndarray,
+        imu_delta: Optional[ImuFrameDelta] = None,
     ) -> Tuple[np.ndarray, bool, bool, str]:
         """Track current frame -> (T_w_c, new_kf_added, loop_closed, status)."""
         gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
+        has_imu = imu_delta is not None and imu_delta.valid
 
         if not self.keyframes:
-            self._add_keyframe(frame_id, rgb_u8, depth_clean, gray, np.eye(4, dtype=np.float64))
+            T0 = np.eye(4, dtype=np.float64)
+            if has_imu and self.gravity_align:
+                T0[:3, :3] = compute_gravity_alignment_rotation(imu_delta.gravity_cam)
+            self._add_keyframe(frame_id, rgb_u8, depth_clean, gray, T0)
             self.trajectory_poses.append(self.T_w_c.copy())
-            self.status = "TRACKING"
+            self.tracking_mode = "VIO_IMU" if has_imu else "VISUAL"
+            self.status = "VIO_TRACKING" if has_imu else "TRACKING"
             self.last_tracked_pts = self.klt_prev_pts.reshape(-1, 2) if self.klt_prev_pts is not None else np.empty((0, 2))
             return self.T_w_c.copy(), True, False, self.status
 
         tracked = False
         inlier_count = 0
         T_kf_cur_new = self.T_kf_cur.copy()
+        use_imu_step = has_imu and imu_delta.dt_s > 0.0
+        R_pred_kf_cur = self.T_kf_cur[:3, :3] @ imu_delta.dR_cam if use_imu_step else self.T_kf_cur[:3, :3]
+        whip_blur = bool(has_imu and imu_delta.angular_speed_rad_s > 3.2)
 
-        # 1. Primary tracker: KLT sparse optical flow + 3D-2D PnP-RANSAC vs active keyframe
+        # 1. Primary tracker: KLT sparse optical flow (seeded with IMU homography when rotating) + 3D-2D PnP-RANSAC
         if self.klt_prev_pts is not None and len(self.klt_prev_pts) >= 16 and self.prev_gray is not None:
-            p1, st, _ = cv2.calcOpticalFlowPyrLK(
-                self.prev_gray, gray, self.klt_prev_pts, None, winSize=(21, 21), maxLevel=3
-            )
+            p1_init = self._predict_klt_init(self.klt_prev_pts, imu_delta.dR_cam) if use_imu_step else None
+            if p1_init is not None:
+                p1, st, _ = cv2.calcOpticalFlowPyrLK(
+                    self.prev_gray, gray, self.klt_prev_pts, p1_init,
+                    winSize=(21, 21), maxLevel=3, flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+                )
+            else:
+                p1, st, _ = cv2.calcOpticalFlowPyrLK(
+                    self.prev_gray, gray, self.klt_prev_pts, None, winSize=(21, 21), maxLevel=3
+                )
             p0b, stb, _ = cv2.calcOpticalFlowPyrLK(
                 gray, self.prev_gray, p1, None, winSize=(21, 21), maxLevel=3
             )
@@ -336,10 +400,14 @@ class HybridRGBDSLAMTracker:
                     cand = np.linalg.inv(T_cur_kf)
                     step_t = np.linalg.norm(cand[:3, 3] - self.T_kf_cur[:3, 3])
                     step_r = _rotation_angle_deg(cand[:3, :3].T @ self.T_kf_cur[:3, :3])
-                    if step_t < 0.65 and step_r < 35.0:
+                    imu_err = _rotation_angle_deg(cand[:3, :3].T @ R_pred_kf_cur) if use_imu_step else 0.0
+                    if step_t < 0.65 and step_r < 35.0 and (not use_imu_step or imu_err < 18.0):
+                        if use_imu_step and len(inl_idx) < 30 and imu_err < 12.0:
+                            # Regularize weak visual rotation toward gyro/rotation-vector prediction
+                            cand[:3, :3] = cand[:3, :3] @ so3_exp(0.35 * _so3_log(cand[:3, :3].T @ R_pred_kf_cur))
                         T_kf_cur_new = cand
                         inlier_count = len(inl_idx)
-                        self.klt_prev_pts = p1[good].reshape(-1, 1, 2)
+                        self.klt_prev_pts = np.ascontiguousarray(p1[good], dtype=np.float32).reshape(-1, 1, 2)
                         self.klt_kf_P3d = P3_g
                         self.last_tracked_pts = p2_g[inl_idx]
                         tracked = True
@@ -350,11 +418,12 @@ class HybridRGBDSLAMTracker:
             active_kf = self.keyframes[self.active_kf_idx]
             T_rel, inl_orb = self._match_orb_pnp(active_kf, orb_uv, orb_desc, reproj=3.0)
             if T_rel is not None and inl_orb >= 16:
-                T_kf_cur_new = T_rel
-                inlier_count = inl_orb
-                tracked = True
-            else:
-                # Search recent + older keyframes for relocalization
+                imu_err = _rotation_angle_deg(T_rel[:3, :3].T @ R_pred_kf_cur) if use_imu_step else 0.0
+                if not use_imu_step or imu_err < 22.0:
+                    T_kf_cur_new = T_rel
+                    inlier_count = inl_orb
+                    tracked = True
+            if not tracked:
                 for kf in reversed(self.keyframes):
                     T_rel, inl_orb = self._match_orb_pnp(kf, orb_uv, orb_desc, reproj=3.2)
                     if T_rel is not None and inl_orb >= 20:
@@ -364,23 +433,58 @@ class HybridRGBDSLAMTracker:
                         tracked = True
                         break
 
+        # 3. IMU Rotational Dead-Reckoning Hold when camera crosses low-texture wall
         if not tracked:
             self.lost_streak += 1
             self.prev_gray = gray
             self.last_tracked_pts = np.empty((0, 2), dtype=np.float32)
+            if use_imu_step and self.lost_streak < 35:
+                active_kf = self.keyframes[self.active_kf_idx]
+                self.T_kf_cur[:3, :3] = R_pred_kf_cur
+                dt = min(float(imu_delta.dt_s), 0.08)
+                self._vel_w = self._vel_w * 0.75
+                d_pos_w = self._vel_w * dt
+                if np.linalg.norm(d_pos_w) > 0.035:
+                    d_pos_w = d_pos_w * (0.035 / np.linalg.norm(d_pos_w))
+                self.T_w_c[:3, :3] = active_kf.pose_w_c[:3, :3] @ self.T_kf_cur[:3, :3]
+                self.T_w_c[:3, 3] = self.T_w_c[:3, 3] + d_pos_w
+                self.T_kf_cur = np.linalg.inv(active_kf.pose_w_c) @ self.T_w_c
+                # Refresh KLT anchors using valid depth so next frame re-locks cleanly
+                klt_new, P3_new = self._extract_klt_features(gray, depth_clean)
+                if len(klt_new) >= 16:
+                    # Lift P3 into active KF frame via IMU-propagated pose
+                    R_kf_c = self.T_kf_cur[:3, :3]
+                    t_kf_c = self.T_kf_cur[:3, 3]
+                    self.klt_prev_pts = klt_new
+                    self.klt_kf_P3d = (P3_new @ R_kf_c.T) + t_kf_c
+                self.tracking_mode = "IMU_HOLD"
+                self.status = "VIO_IMU_HOLD"
+                self.trajectory_poses.append(self.T_w_c.copy())
+                return self.T_w_c.copy(), False, False, self.status
+
+            self.tracking_mode = "LOST"
             self.status = "LOST (Relocalizing)"
             return self.T_w_c.copy(), False, False, self.status
 
+        prev_pos = self.T_w_c[:3, 3].copy()
         self.lost_streak = 0
         self.T_kf_cur = T_kf_cur_new
         active_kf = self.keyframes[self.active_kf_idx]
         self.T_w_c = active_kf.pose_w_c @ self.T_kf_cur
+        if use_imu_step:
+            dt = max(float(imu_delta.dt_s), 1e-3)
+            vel_meas = (self.T_w_c[:3, 3] - prev_pos) / dt
+            vnorm = float(np.linalg.norm(vel_meas))
+            if vnorm > 2.5:
+                vel_meas = vel_meas * (2.5 / vnorm)
+            self._vel_w = 0.6 * self._vel_w + 0.4 * vel_meas
         self.prev_gray = gray
-        self.status = "TRACKING"
+        self.tracking_mode = "VIO_IMU" if has_imu else "VISUAL"
+        self.status = "VIO_TRACKING" if has_imu else "TRACKING"
 
         trans_d = float(np.linalg.norm(self.T_kf_cur[:3, 3]))
         rot_d = _rotation_angle_deg(self.T_kf_cur[:3, :3])
-        need_kf = trans_d >= self.kf_min_trans or rot_d >= self.kf_min_rot_deg or inlier_count < 38
+        need_kf = (trans_d >= self.kf_min_trans or rot_d >= self.kf_min_rot_deg or inlier_count < 38) and not whip_blur
         kf_added, loop_closed = False, False
         if need_kf:
             kf_added, loop_closed = self._add_keyframe(frame_id, rgb_u8, depth_clean, gray, self.T_w_c)
