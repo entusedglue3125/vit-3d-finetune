@@ -6,3 +6,7 @@ runs/
 eval_outputs/
 __pycache__/
 *.pyc
+*.apk
+mobile_cam_apk/.gradle/
+mobile_cam_apk/**/build/
+mobile_cam_apk/local.properties
