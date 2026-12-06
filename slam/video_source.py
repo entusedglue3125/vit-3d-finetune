@@ -1,9 +1,12 @@
 import glob
 import math
 import os
+import shutil
+import subprocess
 import threading
 import time
-from typing import Iterator, Optional, Sequence, Tuple
+from typing import Iterator, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 import cv2
 import numpy as np
@@ -21,13 +24,15 @@ def compute_crop_intrinsics(
     fy: Optional[float] = None,
     cx: Optional[float] = None,
     cy: Optional[float] = None,
+    use_max_dim_fov: bool = False,
 ) -> Tuple[float, float, float, float]:
     """Compute exact pinhole intrinsics after center-square crop and resize to image_size."""
     crop_side = min(orig_w, orig_h)
     scale = float(image_size) / float(crop_side)
 
     if fx is None:
-        fx_orig = (orig_w * 0.5) / math.tan(math.radians(hfov_deg) * 0.5)
+        fov_ref = max(orig_w, orig_h) if use_max_dim_fov else orig_w
+        fx_orig = (fov_ref * 0.5) / math.tan(math.radians(hfov_deg) * 0.5)
     else:
         fx_orig = float(fx)
     fy_orig = float(fy) if fy is not None else fx_orig
@@ -66,8 +71,65 @@ def preprocess_bgr_frame(
     return resized_rgb, tensor.unsqueeze(0)
 
 
+def _rotate_bgr(frame: np.ndarray, rotate_deg: int) -> np.ndarray:
+    if rotate_deg == 90:
+        return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+    if rotate_deg == 180:
+        return cv2.rotate(frame, cv2.ROTATE_180)
+    if rotate_deg == 270:
+        return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return frame
+
+
+def _setup_adb_forward() -> List[str]:
+    """Forward standard Android camera app ports over USB ADB and return stream URLs."""
+    adb_bin = shutil.which("adb") or os.path.expanduser("~/.local/bin/adb")
+    if not adb_bin or not os.path.isfile(adb_bin):
+        raise RuntimeError("`adb` not found. Install android-tools or connect via Wi-Fi IP URL.")
+    out = subprocess.check_output([adb_bin, "devices"], text=True, timeout=5)
+    attached = [ln for ln in out.splitlines()[1:] if ln.strip().endswith("device")]
+    if not attached:
+        raise RuntimeError("No USB Android device detected by `adb devices` (enable USB debugging).")
+    for port in (8080, 4747):
+        subprocess.run([adb_bin, "forward", f"tcp:{port}", f"tcp:{port}"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return [
+        "http://127.0.0.1:8080/video",
+        "http://127.0.0.1:4747/video",
+        "http://127.0.0.1:4747/mjpegfeed",
+    ]
+
+
+def _ensure_local_no_proxy(url: str) -> None:
+    """Bypass HTTP proxy for loopback/LAN mobile camera hosts when proxy env vars are set."""
+    host = urlparse(url).hostname
+    if not host:
+        return
+    defaults = ["127.0.0.1", "localhost", host]
+    for key in ("no_proxy", "NO_PROXY"):
+        cur = [x.strip() for x in os.environ.get(key, "").split(",") if x.strip()]
+        for item in defaults:
+            if item not in cur:
+                cur.append(item)
+        os.environ[key] = ",".join(cur)
+
+
+def _resolve_stream_candidates(source_raw: str) -> List[int | str]:
+    low = source_raw.lower()
+    if low == "adb":
+        return _setup_adb_forward()
+    if source_raw.isdigit():
+        return [int(source_raw)]
+    if low.startswith(("http://", "https://")):
+        _ensure_local_no_proxy(source_raw)
+        parsed = urlparse(source_raw)
+        if parsed.path in ("", "/"):
+            base = source_raw.rstrip("/")
+            return [f"{base}/video", f"{base}/mjpegfeed", f"{base}/videofeed", source_raw]
+    return [source_raw]
+
+
 class LiveVideoSource:
-    """Unified source for webcams (/dev/video*), RTSP/HTTP streams, video files, or image folders."""
+    """Unified source for webcams, mobile HTTP/RTSP/ADB streams, video files, or image folders."""
 
     def __init__(
         self,
@@ -77,11 +139,14 @@ class LiveVideoSource:
         stride: int = 1,
         max_frames: int = 0,
         target_fps: float = 0.0,
+        rotate_deg: int = 0,
     ) -> None:
         self.source_raw = str(source)
+        self.resolved_source = self.source_raw
         self.stride = max(1, int(stride))
         self.max_frames = int(max_frames)
         self.target_fps = float(target_fps)
+        self.rotate_deg = int(rotate_deg)
         self.is_live_camera = False
         self.is_folder = False
 
@@ -106,21 +171,35 @@ class LiveVideoSource:
             sample = cv2.imread(self._image_paths[0])
             if sample is None:
                 raise IOError(f"Failed to read first image {self._image_paths[0]!r}")
+            sample = _rotate_bgr(sample, self.rotate_deg)
             self.orig_h, self.orig_w = sample.shape[:2]
         else:
-            src_arg: int | str = int(self.source_raw) if self.source_raw.isdigit() else self.source_raw
-            self.is_live_camera = isinstance(src_arg, int) or self.source_raw.startswith(("rtsp://", "http://", "https://"))
-            self._cap = cv2.VideoCapture(src_arg)
-            if not self._cap.isOpened():
-                raise RuntimeError(f"Unable to open video source {self.source_raw!r}")
-            if isinstance(src_arg, int):
-                self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-                self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-                self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            ret, first = self._cap.read()
-            if not ret or first is None:
-                self._cap.release()
-                raise RuntimeError(f"Failed to read initial frame from {self.source_raw!r}")
+            candidates = _resolve_stream_candidates(self.source_raw)
+            first = None
+            for cand in candidates:
+                cap = cv2.VideoCapture(cand)
+                if not cap.isOpened():
+                    cap.release()
+                    continue
+                if isinstance(cand, int):
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                ret, fr = cap.read()
+                if ret and fr is not None:
+                    self._cap = cap
+                    self.resolved_source = str(cand)
+                    first = _rotate_bgr(fr, self.rotate_deg)
+                    self.is_live_camera = isinstance(cand, int) or str(cand).lower().startswith(
+                        ("rtsp://", "http://", "https://")
+                    )
+                    break
+                cap.release()
+
+            if self._cap is None or first is None:
+                raise RuntimeError(
+                    f"Unable to open video/mobile stream from {self.source_raw!r} (tried {candidates})."
+                )
             self.orig_h, self.orig_w = first.shape[:2]
             self._latest_frame = first
             self._frame_seq = 1
@@ -135,6 +214,7 @@ class LiveVideoSource:
             if not ret or frame is None:
                 time.sleep(0.005)
                 continue
+            frame = _rotate_bgr(frame, self.rotate_deg)
             with self._lock:
                 self._latest_frame = frame
                 self._frame_seq += 1
@@ -152,7 +232,7 @@ class LiveVideoSource:
                 frame = cv2.imread(path)
                 if frame is None:
                     continue
-                yield count, frame
+                yield count, _rotate_bgr(frame, self.rotate_deg)
                 count += 1
                 if self.target_fps > 0:
                     dt = time.perf_counter() - t_prev
@@ -198,7 +278,7 @@ class LiveVideoSource:
             if not ret or frame is None:
                 break
             if raw_idx % self.stride == 0:
-                yield count, frame
+                yield count, _rotate_bgr(frame, self.rotate_deg)
                 count += 1
                 if self.target_fps > 0:
                     dt = time.perf_counter() - t_prev

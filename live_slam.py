@@ -13,12 +13,13 @@ from slam.visualizer import LiveSLAMVisualizer
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Real-time Live Video to 3D Metric SLAM using Fine-Tuned ViT")
-    parser.add_argument("--source", type=str, default="0", help="Camera index (0), RTSP/HTTP URL, video.mp4, or image directory")
+    parser.add_argument("--source", type=str, default="0", help="Camera index (0), mobile HTTP/RTSP URL, 'adb' (USB Android), video.mp4, or image directory")
     parser.add_argument("--config", type=str, default="configs/iter8.yaml", help="Model config path")
     parser.add_argument("--checkpoint", type=str, default="checkpoints/iter8/best.pt", help="Fine-tuned checkpoint path")
     parser.add_argument("--output-dir", type=str, default="live_slam_outputs", help="Directory for PLY map, mesh & trajectory")
-    parser.add_argument("--preset", type=str, default=None, choices=["replica"], help="Optional camera preset intrinsics")
-    parser.add_argument("--hfov", type=float, default=62.0, help="Horizontal FOV (deg) if fx/fy not specified")
+    parser.add_argument("--preset", type=str, default=None, choices=["replica", "mobile"], help="Camera preset intrinsics (mobile=68deg wide-edge FOV)")
+    parser.add_argument("--rotate", type=int, default=0, choices=[0, 90, 180, 270], help="Rotate incoming frames clockwise (deg) for portrait/mounted phone")
+    parser.add_argument("--hfov", type=float, default=None, help="Horizontal/wide-edge FOV (deg) if fx/fy not specified")
     parser.add_argument("--fx", type=float, default=None, help="Original camera fx in pixels")
     parser.add_argument("--fy", type=float, default=None, help="Original camera fy in pixels")
     parser.add_argument("--cx", type=float, default=None, help="Original camera cx in pixels")
@@ -44,6 +45,7 @@ def main() -> None:
         stride=args.stride,
         max_frames=args.max_frames,
         target_fps=args.target_fps,
+        rotate_deg=args.rotate,
     )
 
     if args.preset == "replica":
@@ -51,18 +53,20 @@ def main() -> None:
         args.fy = 600.0
         args.cx = 599.5
         args.cy = 339.5
+    fov_deg = args.hfov if args.hfov is not None else (68.0 if args.preset == "mobile" else 62.0)
 
     fx, fy, cx, cy = compute_crop_intrinsics(
         source.orig_w,
         source.orig_h,
         estimator.image_size,
-        hfov_deg=args.hfov,
+        hfov_deg=fov_deg,
         fx=args.fx,
         fy=args.fy,
         cx=args.cx,
         cy=args.cy,
+        use_max_dim_fov=(args.preset == "mobile"),
     )
-    print(f"Live SLAM initialized | source={args.source!r} ({source.orig_w}x{source.orig_h}) -> crop {estimator.image_size}x{estimator.image_size} | fx={fx:.1f}, fy={fy:.1f}")
+    print(f"Live SLAM initialized | source={source.resolved_source!r} ({source.orig_w}x{source.orig_h}) -> crop {estimator.image_size}x{estimator.image_size} | fx={fx:.1f}, fy={fy:.1f}")
 
     tracker = HybridRGBDSLAMTracker(
         img_size=estimator.image_size,
