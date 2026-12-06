@@ -1,0 +1,76 @@
+from typing import Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import torch
+import yaml
+
+from data.datasets import _load_image_norm_params
+from models.vit_model import build_model
+from train import get_amp_dtype
+
+
+class ViTDepthEstimator:
+    """Real-time fine-tuned ViT metric depth predictor with motion-aware EMA & edge filtering."""
+
+    def __init__(
+        self,
+        config_path: str,
+        checkpoint_path: str,
+        ema_alpha: float = 0.25,
+        edge_grad_thresh: float = 0.06,
+        min_depth: float = 0.2,
+        max_depth: float = 8.0,
+    ) -> None:
+        with open(config_path, "r") as f:
+            self.cfg = yaml.safe_load(f)
+
+        self.image_size = int(self.cfg["model"]["image_size"])
+        self.mean, self.std = _load_image_norm_params(self.cfg["model"]["backbone"])
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.use_amp, self.amp_dtype = get_amp_dtype(self.cfg["training"].get("precision", "bf16"))
+
+        self.model = build_model(self.cfg).to(self.device).eval()
+        ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        self.model.load_state_dict(ckpt["model_state_dict"], strict=True)
+
+        self.ema_alpha = float(np.clip(ema_alpha, 0.0, 0.85))
+        self.edge_grad_thresh = float(edge_grad_thresh)
+        self.min_depth = float(min_depth)
+        self.max_depth = float(max_depth)
+
+        self._prev_depth: Optional[np.ndarray] = None
+        self._prev_gray: Optional[np.ndarray] = None
+
+    def reset_temporal(self) -> None:
+        self._prev_depth = None
+        self._prev_gray = None
+
+    @torch.inference_mode()
+    def predict(
+        self, pixel_tensor: torch.Tensor, rgb_u8: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Predict raw metric depth [H,W] (meters) and boundary-filtered clean depth [H,W]."""
+        px = pixel_tensor.to(self.device, non_blocking=True)
+        with torch.amp.autocast("cuda", enabled=self.use_amp, dtype=self.amp_dtype):
+            pred = self.model(px)
+        depth = pred[0, 0].float().cpu().numpy()
+
+        gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY).astype(np.float32)
+        if self.ema_alpha > 0.0 and self._prev_depth is not None and self._prev_gray is not None:
+            # Blend temporally only on static pixels so camera panning never ghosts depth
+            diff = np.abs(gray - self._prev_gray) / 18.0
+            static_w = np.exp(-diff * diff) * self.ema_alpha
+            depth = (1.0 - static_w) * depth + static_w * self._prev_depth
+
+        self._prev_depth = depth
+        self._prev_gray = gray
+
+        # Zero-mask sharp depth discontinuities (dilated 1px) to avoid flying veil points
+        gx = np.abs(np.diff(depth, axis=1, prepend=depth[:, :1]))
+        gy = np.abs(np.diff(depth, axis=0, prepend=depth[:1, :]))
+        rel_jump = np.maximum(gx, gy) / np.maximum(depth, 0.2)
+        edge_mask = cv2.dilate((rel_jump > self.edge_grad_thresh).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        valid = (~edge_mask) & (depth >= self.min_depth) & (depth <= self.max_depth)
+        depth_clean = np.where(valid, depth, 0.0).astype(np.float32)
+        return depth, depth_clean
