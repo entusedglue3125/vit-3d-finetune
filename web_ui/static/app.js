@@ -113,10 +113,27 @@ scene.add(grid);
 const axes = new THREE.AxesHelper(0.35);
 scene.add(axes);
 
+function createSplatTexture() {
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 64;
+  const g = c.getContext("2d");
+  g.clearRect(0, 0, 64, 64);
+  g.fillStyle = "#ffffff";
+  g.beginPath();
+  g.arc(32, 32, 29, 0, Math.PI * 2);
+  g.fill();
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 // Map SLAM camera-0 world (+X right, +Y down, +Z forward) into WebGL (+X right, +Y up, -Z forward)
 const pcdGeo = new THREE.BufferGeometry();
 const pcdMat = new THREE.PointsMaterial({
-  size: parseFloat(ptSizeSlider.value) * 0.012,
+  size: parseFloat(ptSizeSlider.value) * 0.015,
+  map: createSplatTexture(),
+  alphaTest: 0.35,
   vertexColors: true,
   sizeAttenuation: true,
 });
@@ -281,7 +298,7 @@ btnViewTop.addEventListener("click", () => setViewPreset("top"));
 btnViewFollow.addEventListener("click", () => setViewPreset("follow"));
 
 ptSizeSlider.addEventListener("input", () => {
-  pcdMat.size = parseFloat(ptSizeSlider.value) * 0.012;
+  pcdMat.size = parseFloat(ptSizeSlider.value) * 0.015;
 });
 
 function animate3d() {
@@ -367,14 +384,16 @@ function draw2dMap() {
   // Projected 2D point cloud slice (filtering extreme high ceiling points)
   if (hasPts) {
     const nPts = latestCloudXyz.length / 3;
-    const step = Math.max(1, Math.floor(nPts / 16000));
+    const step = Math.max(1, Math.floor(nPts / 50000));
+    const stamp = Math.max(3, Math.min(5, Math.round(drawSize / 100)));
+    const halfStamp = stamp * 0.5;
     for (let i = 0; i < nPts; i += step) {
       const j = i * 3;
       const ySlam = latestCloudXyz[j + 1];
       if (-ySlam > 1.15) continue; // keep walls/floor clear under ceiling
       const [px, py] = toPx(latestCloudXyz[j], latestCloudXyz[j + 2]);
       ctx2d.fillStyle = `rgb(${latestCloudRgb[j]},${latestCloudRgb[j + 1]},${latestCloudRgb[j + 2]})`;
-      ctx2d.fillRect(px, py, 2, 2);
+      ctx2d.fillRect(px - halfStamp, py - halfStamp, stamp, stamp);
     }
   }
 

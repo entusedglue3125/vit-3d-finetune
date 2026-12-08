@@ -1,10 +1,85 @@
 import os
-from typing import Sequence
+from typing import Sequence, Tuple
 
 import numpy as np
 import open3d as o3d
 
 from slam.odometry import Keyframe
+
+
+def densify_mesh_to_points(
+    mesh: o3d.geometry.TriangleMesh,
+    target_min_points: int = 160000,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Vectorized barycentric triangle subdivision producing dense surface points + RGB."""
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    tris = np.asarray(mesh.triangles, dtype=np.int64)
+    if len(verts) == 0:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
+    if mesh.has_vertex_colors():
+        cols = np.asarray(mesh.vertex_colors, dtype=np.float32)
+        if cols.max() > 1.5:
+            cols = cols / 255.0
+        cols = np.clip(cols, 0.0, 1.0)
+    else:
+        cols = np.full((len(verts), 3), 0.78, dtype=np.float32)
+
+    if len(tris) == 0:
+        return verts, cols
+
+    v0, v1, v2 = verts[tris[:, 0]], verts[tris[:, 1]], verts[tris[:, 2]]
+    c0, c1, c2 = cols[tris[:, 0]], cols[tris[:, 1]], cols[tris[:, 2]]
+
+    pts_parts = [
+        verts,
+        0.5 * (v0 + v1),
+        0.5 * (v1 + v2),
+        0.5 * (v2 + v0),
+        (v0 + v1 + v2) / 3.0,
+    ]
+    col_parts = [
+        cols,
+        0.5 * (c0 + c1),
+        0.5 * (c1 + c2),
+        0.5 * (c2 + c0),
+        (c0 + c1 + c2) / 3.0,
+    ]
+
+    cur_count = len(verts) + 4 * len(tris)
+    if cur_count < target_min_points and len(tris) > 0:
+        # Add 3 interior barycentric samples per triangle for tight continuous fill
+        pts_parts.extend([
+            0.6 * v0 + 0.2 * v1 + 0.2 * v2,
+            0.2 * v0 + 0.6 * v1 + 0.2 * v2,
+            0.2 * v0 + 0.2 * v1 + 0.6 * v2,
+        ])
+        col_parts.extend([
+            0.6 * c0 + 0.2 * c1 + 0.2 * c2,
+            0.2 * c0 + 0.6 * c1 + 0.2 * c2,
+            0.2 * c0 + 0.2 * c1 + 0.6 * c2,
+        ])
+
+    cur_count2 = cur_count + (3 * len(tris) if cur_count < target_min_points else 0)
+    if cur_count2 < target_min_points and len(tris) > 0:
+        # Second edge-third pass for smaller scans (e.g. single-angle webcam captures)
+        pts_parts.extend([
+            (2.0 * v0 + v1) / 3.0,
+            (v0 + 2.0 * v1) / 3.0,
+            (2.0 * v1 + v2) / 3.0,
+            (v1 + 2.0 * v2) / 3.0,
+            (2.0 * v2 + v0) / 3.0,
+            (v2 + 2.0 * v0) / 3.0,
+        ])
+        col_parts.extend([
+            (2.0 * c0 + c1) / 3.0,
+            (c0 + 2.0 * c1) / 3.0,
+            (2.0 * c1 + c2) / 3.0,
+            (c1 + 2.0 * c2) / 3.0,
+            (2.0 * c2 + c0) / 3.0,
+            (c2 + 2.0 * c0) / 3.0,
+        ])
+
+    return np.concatenate(pts_parts, axis=0), np.concatenate(col_parts, axis=0)
 
 
 class TSDFMapBuilder:
@@ -17,10 +92,10 @@ class TSDFMapBuilder:
         fy: float,
         cx: float,
         cy: float,
-        voxel_size: float = 0.025,
-        trunc_voxel_multiplier: float = 4.0,
+        voxel_size: float = 0.012,
+        trunc_voxel_multiplier: float = 5.0,
         depth_trunc: float = 7.5,
-        block_count: int = 30000,
+        block_count: int = 65000,
     ) -> None:
         self.img_size = int(img_size)
         K = np.array(
@@ -76,10 +151,10 @@ class TSDFMapBuilder:
                 self.trunc_voxel_multiplier,
             )
         if refresh_pcd:
-            self.cached_pcd = self.extract_legacy_pcd(weight_threshold=0.5)
+            self.cached_pcd = self.extract_dense_pcd(weight_threshold=0.20)
         return self.cached_pcd
 
-    def extract_legacy_pcd(self, weight_threshold: float = 0.5) -> o3d.geometry.PointCloud:
+    def extract_legacy_pcd(self, weight_threshold: float = 0.25) -> o3d.geometry.PointCloud:
         try:
             tpcd = self.vbg.extract_point_cloud(weight_threshold=float(weight_threshold))
             if len(tpcd.point.positions) == 0:
@@ -94,17 +169,33 @@ class TSDFMapBuilder:
         except Exception:
             return o3d.geometry.PointCloud()
 
+    def extract_dense_pcd(self, weight_threshold: float = 0.20, target_min_points: int = 160000) -> o3d.geometry.PointCloud:
+        """Extract dense surface-filled point cloud by subdividing TSDF triangles + voxel surface."""
+        try:
+            tmesh = self.vbg.extract_triangle_mesh(weight_threshold=float(weight_threshold))
+            if len(tmesh.vertex.positions) > 0:
+                mesh = tmesh.to_legacy()
+                pts, cols = densify_mesh_to_points(mesh, target_min_points=target_min_points)
+                if len(pts) > 0:
+                    out = o3d.geometry.PointCloud()
+                    out.points = o3d.utility.Vector3dVector(pts.astype(np.float64))
+                    out.colors = o3d.utility.Vector3dVector(cols.astype(np.float64))
+                    return out
+        except Exception:
+            pass
+        return self.extract_legacy_pcd(weight_threshold=weight_threshold)
+
     def rebuild_from_keyframes(self, keyframes: Sequence[Keyframe]) -> o3d.geometry.PointCloud:
         """Rebuild TSDF cleanly from updated pose-graph keyframes after a loop closure."""
         self.vbg = self._new_volume()
         for kf in keyframes:
             self.integrate_keyframe(kf, refresh_pcd=False)
-        self.cached_pcd = self.extract_legacy_pcd(weight_threshold=0.5)
+        self.cached_pcd = self.extract_dense_pcd(weight_threshold=0.20)
         return self.cached_pcd
 
     def save_outputs(self, output_dir: str, trajectory_poses: Sequence[np.ndarray]) -> dict:
         os.makedirs(output_dir, exist_ok=True)
-        pcd = self.extract_legacy_pcd(weight_threshold=0.5)
+        pcd = self.extract_dense_pcd(weight_threshold=0.20)
         pcd_path = os.path.join(output_dir, "slam_map_points.ply")
         mesh_path = os.path.join(output_dir, "slam_map_mesh.ply")
         traj_path = os.path.join(output_dir, "trajectory_c2w.txt")
@@ -114,9 +205,9 @@ class TSDFMapBuilder:
 
         n_verts, n_tris = 0, 0
         try:
-            tmesh = self.vbg.extract_triangle_mesh(weight_threshold=1.0)
+            tmesh = self.vbg.extract_triangle_mesh(weight_threshold=0.5)
             if len(tmesh.vertex.positions) == 0:
-                tmesh = self.vbg.extract_triangle_mesh(weight_threshold=0.5)
+                tmesh = self.vbg.extract_triangle_mesh(weight_threshold=0.2)
             if len(tmesh.vertex.positions) > 0:
                 mesh = tmesh.to_legacy()
                 if mesh.has_vertex_colors():

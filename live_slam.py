@@ -29,7 +29,7 @@ def main() -> None:
     parser.add_argument("--stride", type=int, default=1, help="Frame stride for video files / image directories")
     parser.add_argument("--max-frames", type=int, default=0, help="Stop cleanly after N frames (0 = run until stream ends or Q)")
     parser.add_argument("--target-fps", type=float, default=0.0, help="Optional pacing cap in FPS (0 = max speed)")
-    parser.add_argument("--voxel-size", type=float, default=0.025, help="TSDF voxel size in meters")
+    parser.add_argument("--voxel-size", type=float, default=0.015, help="TSDF voxel size in meters")
     parser.add_argument("--ema", type=float, default=0.25, help="Motion-gated temporal depth EMA strength [0..0.85]")
     parser.add_argument("--no-loop-closure", action="store_true", help="Disable ORB loop closure + pose graph optimization")
     parser.add_argument("--no-imu", action="store_true", help="Disable phone IMU motion fusion (visual-only tracking)")

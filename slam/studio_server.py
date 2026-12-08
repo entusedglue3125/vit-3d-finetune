@@ -22,7 +22,7 @@ from pydantic import BaseModel
 
 from slam.depth_estimator import ViTDepthEstimator
 from slam.imu_fusion import ImuFrameDelta
-from slam.mapper import TSDFMapBuilder
+from slam.mapper import TSDFMapBuilder, densify_mesh_to_points
 from slam.odometry import HybridRGBDSLAMTracker
 from slam.phone_link import DiscoveredPhone, PhoneAutoDiscovery
 from slam.video_source import LiveVideoSource, compute_crop_intrinsics, preprocess_bgr_frame
@@ -34,17 +34,20 @@ WEB_UI_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "web_
 def pack_pointcloud_binary(
     points_xyz: np.ndarray,
     colors_rgb01: Optional[np.ndarray] = None,
-    max_points: int = 90000,
+    max_points: int = 240000,
 ) -> bytes:
     """Pack [N,3] float32 XYZ + [N,3] uint8 RGB into compact WebSocket binary payload."""
     n = len(points_xyz)
     if n == 0:
         return struct.pack("<BBHI", 0x56, 0x01, 0, 0)
     if n > max_points:
-        step = max(1, n // max_points)
-        points_xyz = points_xyz[::step][:max_points]
+        # Uniform random index selection prevents ordered-grid stripe holes
+        rng = np.random.default_rng(1234)
+        idx = rng.choice(n, size=max_points, replace=False)
+        idx.sort()
+        points_xyz = points_xyz[idx]
         if colors_rgb01 is not None and len(colors_rgb01) >= n:
-            colors_rgb01 = colors_rgb01[::step][:max_points]
+            colors_rgb01 = colors_rgb01[idx]
         n = len(points_xyz)
 
     xyz_f32 = np.ascontiguousarray(points_xyz, dtype=np.float32)
@@ -274,7 +277,10 @@ class SlamStudioEngine:
             use_max_dim_fov=(preset == "mobile"),
         )
         new_tracker = HybridRGBDSLAMTracker(img_size=img_size, fx=fx, fy=fy, cx=cx, cy=cy, enable_loop_closure=True)
-        new_mapper = TSDFMapBuilder(img_size=img_size, fx=fx, fy=fy, cx=cx, cy=cy, voxel_size=0.025)
+        new_mapper = TSDFMapBuilder(
+            img_size=img_size, fx=fx, fy=fy, cx=cx, cy=cy,
+            voxel_size=0.012, trunc_voxel_multiplier=5.0, block_count=65000,
+        )
 
         old_src: Optional[LiveVideoSource]
         with self._lock:
@@ -430,15 +436,20 @@ class SlamStudioEngine:
 
         pts_xyz = np.empty((0, 3), dtype=np.float32)
         cols = np.empty((0, 3), dtype=np.float32)
+        if os.path.isfile(mesh_path):
+            mesh = o3d.io.read_triangle_mesh(mesh_path)
+            pts_xyz, cols = densify_mesh_to_points(mesh, target_min_points=200000)
         if os.path.isfile(pts_path):
             pcd = o3d.io.read_point_cloud(pts_path)
-            pts_xyz = np.asarray(pcd.points, dtype=np.float32)
-            cols = np.asarray(pcd.colors, dtype=np.float32)
-        elif os.path.isfile(mesh_path):
-            mesh = o3d.io.read_triangle_mesh(mesh_path)
-            pts_xyz = np.asarray(mesh.vertices, dtype=np.float32)
-            cols = np.asarray(mesh.vertex_colors, dtype=np.float32)
-        else:
+            p_arr = np.asarray(pcd.points, dtype=np.float32)
+            c_arr = np.asarray(pcd.colors, dtype=np.float32)
+            if len(pts_xyz) == 0:
+                pts_xyz, cols = p_arr, c_arr
+            elif len(p_arr) > 0 and len(pts_xyz) < 220000:
+                pts_xyz = np.concatenate([pts_xyz, p_arr], axis=0)
+                if len(c_arr) == len(p_arr) and len(cols) > 0:
+                    cols = np.concatenate([cols, c_arr], axis=0)
+        if len(pts_xyz) == 0:
             raise FileNotFoundError(f"No slam_map_points.ply or slam_map_mesh.ply inside {folder!r}")
 
         traj_xyz: List[List[float]] = []
@@ -450,7 +461,7 @@ class SlamStudioEngine:
                 poses = arr.reshape(-1, 4, 4)
                 traj_xyz = [[round(float(p[0, 3]), 4), round(float(p[1, 3]), 4), round(float(p[2, 3]), 4)] for p in poses]
 
-        packed = pack_pointcloud_binary(pts_xyz, cols, max_points=100000)
+        packed = pack_pointcloud_binary(pts_xyz, cols, max_points=240000)
         with self._lock:
             self._latest_cloud_bin = packed
             self._cloud_seq += 1
@@ -698,7 +709,7 @@ class SlamStudioEngine:
         if cloud_updated and pcd is not None and n_pts_actual > 0:
             pts = np.asarray(pcd.points, dtype=np.float32)
             cols = np.asarray(pcd.colors, dtype=np.float32) if pcd.has_colors() else None
-            packed_new = pack_pointcloud_binary(pts, cols, max_points=90000)
+            packed_new = pack_pointcloud_binary(pts, cols, max_points=240000)
 
         with self._lock:
             if packed_new is not None:

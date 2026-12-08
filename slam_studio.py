@@ -69,7 +69,7 @@ def main() -> None:
     if not args.no_browser and os.environ.get("DISPLAY"):
         threading.Thread(target=_open_studio_browser, args=(local_url,), daemon=True).start()
 
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning", ws_max_size=33554432)
 
 
 if __name__ == "__main__":

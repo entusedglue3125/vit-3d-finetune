@@ -19,7 +19,7 @@ class ViTDepthEstimator:
         config_path: str,
         checkpoint_path: str,
         ema_alpha: float = 0.25,
-        edge_grad_thresh: float = 0.06,
+        edge_grad_thresh: float = 0.095,
         min_depth: float = 0.2,
         max_depth: float = 8.0,
     ) -> None:
@@ -74,11 +74,11 @@ class ViTDepthEstimator:
         self._prev_depth = depth
         self._prev_gray = gray
 
-        # Zero-mask sharp depth discontinuities (dilated 1px) to avoid flying veil points
+        # Zero-mask sharp depth discontinuity cliffs without carving sloped surfaces
         gx = np.abs(np.diff(depth, axis=1, prepend=depth[:, :1]))
         gy = np.abs(np.diff(depth, axis=0, prepend=depth[:1, :]))
         rel_jump = np.maximum(gx, gy) / np.maximum(depth, 0.2)
-        edge_mask = cv2.dilate((rel_jump > self.edge_grad_thresh).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        edge_mask = rel_jump > self.edge_grad_thresh
         valid = (~edge_mask) & (depth >= self.min_depth) & (depth <= self.max_depth)
         depth_clean = np.where(valid, depth, 0.0).astype(np.float32)
         return depth, depth_clean

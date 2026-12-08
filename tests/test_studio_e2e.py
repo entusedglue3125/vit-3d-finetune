@@ -333,12 +333,18 @@ class TestSlamStudioE2E(unittest.TestCase):
                 imu_on_res = json.loads(r.read().decode("utf-8"))
             self.assertTrue(imu_on_res.get("use_imu_fusion"))
 
-            # 5. Load existing saved webcam_test map + verify WebSocket JSON & binary stream
+            # 5. Load saved session map + verify dense triangle fill + WebSocket JSON & binary stream
             st_loaded = engine.load_saved_map(os.path.join(out_root, os.path.basename(stop_res["last_saved_dir"])))
             self.assertIn("VIEWING_SAVED", st_loaded.get("status", ""))
+            if os.path.isfile("live_slam_outputs/webcam_test/slam_map_mesh.ply"):
+                import open3d as o3d
+                from slam.mapper import densify_mesh_to_points
+                w_mesh = o3d.io.read_triangle_mesh("live_slam_outputs/webcam_test/slam_map_mesh.ply")
+                d_pts, _ = densify_mesh_to_points(w_mesh, target_min_points=160000)
+                self.assertGreater(len(d_pts), 150000)
 
             async def _check_ws():
-                async with websockets.connect(f"ws://127.0.0.1:{pc_port}/ws/stream") as ws:
+                async with websockets.connect(f"ws://127.0.0.1:{pc_port}/ws/stream", max_size=16 * 1024 * 1024) as ws:
                     got_telem = False
                     got_bin = False
                     for _ in range(10):
