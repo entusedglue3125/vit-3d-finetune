@@ -1,0 +1,71 @@
+experiment_name: "iter10_c_dav2_frozen_neck"
+seed: 42
+output_dir: "checkpoints/iter10_c_dav2_frozen_neck"
+log_dir: "runs/iter10_c_dav2_frozen_neck"
+
+task: "depth"
+
+model:
+  arch: "depth_anything_v2"
+  backbone: "depth-anything/Depth-Anything-V2-Metric-Indoor-Base-hf"
+  image_size: 224
+  mode: "lora"
+  gradient_checkpointing: true
+  head:
+    min_depth: 0.1
+    max_depth: 10.0
+    freeze_neck: true
+    freeze_dav2_head: false
+    use_log_scale: true
+    init_scale: 0.65
+  lora:
+    r: 8
+    lora_alpha: 16
+    lora_dropout: 0.15
+    target_modules: ["query", "value"]
+
+dataset:
+  name: "replica"
+  root: "data/Replica"
+  train_scenes: ["room0", "room1", "room2", "office1", "office2", "office3", "office4"]
+  val_scenes: ["office0"]
+  depth_scale: 6553.5
+  min_depth: 0.1
+  max_depth: 10.0
+  num_workers: 4
+  pin_memory: true
+  augmentations:
+    random_crop: true
+    scale_range: [0.80, 1.25]
+    scale_prob: 0.70
+    scale_log_uniform: true
+    color_jitter:
+      brightness: 0.3
+      contrast: 0.3
+      saturation: 0.3
+      hue: 0.08
+
+training:
+  epochs: 2
+  batch_size: 4
+  grad_accum_steps: 8
+  precision: "bf16"
+  lr: 2.0e-4
+  backbone_lr: 3.0e-5
+  weight_decay: 1.0e-1
+  warmup_ratio: 0.10
+  max_grad_norm: 1.0
+  l1_weight: 0.4
+  log_l1_weight: 1.0
+  near_weight_alpha: 1.5
+  near_weight_tau: 1.5
+  inv_depth_weight: 0.15
+  si_weight: 0.5
+  grad_weight: 0.5
+  num_grad_scales: 4
+  grad_log_space: true
+  temporal_weight: 0.15
+  temporal_max_gap: 2
+  val_every_epochs: 1
+  save_latest: false
+  resume_from: null

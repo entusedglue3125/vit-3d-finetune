@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel
+from transformers import AutoModel, AutoModelForDepthEstimation
 from peft import LoraConfig, get_peft_model
 
 
@@ -465,5 +465,131 @@ class ViTFineTuneModel(nn.Module):
         return f"Trainable params: {trainable:,} / {total:,} ({pct:.2f}%)"
 
 
-def build_model(cfg: Dict[str, Any]) -> ViTFineTuneModel:
+class _DepthAnythingV2Decoder(nn.Module):
+    """Wraps pretrained Depth Anything V2 neck + metric head in fp32 for sharp, quantization-free depth."""
+
+    def __init__(
+        self,
+        neck: nn.Module,
+        dav2_head: nn.Module,
+        min_depth: float = 0.1,
+        max_depth: float = 10.0,
+        use_log_scale: bool = False,
+        init_scale: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.neck = neck
+        self.dav2_head = dav2_head
+        self.min_depth = float(min_depth)
+        self.max_depth = float(max_depth)
+        self.use_log_scale = bool(use_log_scale)
+        if self.use_log_scale:
+            self.log_scale = nn.Parameter(
+                torch.tensor(math.log(max(float(init_scale), 1e-3)), dtype=torch.float32)
+            )
+
+    def forward(
+        self,
+        feature_maps: Sequence[torch.Tensor],
+        patch_h: int,
+        patch_w: int,
+        out_size: Sequence[int],
+    ) -> torch.Tensor:
+        device_type = "cuda" if feature_maps[0].is_cuda else "cpu"
+        with torch.amp.autocast(device_type, enabled=False):
+            fmaps_f = [f.float() for f in feature_maps]
+            fused = self.neck(fmaps_f, patch_h, patch_w)
+            pred = self.dav2_head(fused, patch_h, patch_w)
+            if pred.ndim == 3:
+                pred = pred.unsqueeze(1)
+            if self.use_log_scale:
+                pred = pred * torch.exp(self.log_scale.clamp(-2.0, 2.0))
+            if tuple(pred.shape[-2:]) != (int(out_size[0]), int(out_size[1])):
+                pred = F.interpolate(
+                    pred,
+                    size=(int(out_size[0]), int(out_size[1])),
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            return pred.clamp(self.min_depth, self.max_depth)
+
+
+class DepthAnythingV2LoRAModel(nn.Module):
+    """Depth Anything V2 ViT-Base (pretrained backbone + DPT neck/head) with LoRA adaptation."""
+
+    def __init__(self, cfg: Dict[str, Any]) -> None:
+        super().__init__()
+        m_cfg = cfg["model"]
+        self.task = cfg.get("task", "depth")
+        self.mode = m_cfg.get("mode", "lora")
+
+        base = AutoModelForDepthEstimation.from_pretrained(m_cfg["backbone"])
+        self.patch_size = int(getattr(base.config, "patch_size", 14))
+        backbone = base.backbone
+
+        if m_cfg.get("gradient_checkpointing", True) and hasattr(
+            backbone, "gradient_checkpointing_enable"
+        ):
+            backbone.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+            if hasattr(backbone, "enable_input_require_grads"):
+                backbone.enable_input_require_grads()
+
+        if self.mode == "lora":
+            lora_cfg = m_cfg["lora"]
+            targets = _resolve_lora_targets(backbone, lora_cfg["target_modules"])
+            peft_config = LoraConfig(
+                r=int(lora_cfg["r"]),
+                lora_alpha=int(lora_cfg["lora_alpha"]),
+                lora_dropout=float(lora_cfg.get("lora_dropout", 0.15)),
+                target_modules=targets,
+                bias="none",
+            )
+            self.backbone = get_peft_model(backbone, peft_config)
+        elif self.mode == "linear_probe":
+            for p in backbone.parameters():
+                p.requires_grad = False
+            self.backbone = backbone
+        elif self.mode == "full":
+            for p in backbone.parameters():
+                p.requires_grad = True
+            self.backbone = backbone
+        else:
+            raise ValueError(f"Unsupported model.mode={self.mode!r}")
+
+        head_cfg = m_cfg.get("head", {})
+        self.head = _DepthAnythingV2Decoder(
+            neck=base.neck,
+            dav2_head=base.head,
+            min_depth=float(head_cfg.get("min_depth", 0.1)),
+            max_depth=float(head_cfg.get("max_depth", 10.0)),
+            use_log_scale=bool(head_cfg.get("use_log_scale", False)),
+            init_scale=float(head_cfg.get("init_scale", 1.0)),
+        )
+        if bool(head_cfg.get("freeze_neck", False)):
+            for p in self.head.neck.parameters():
+                p.requires_grad = False
+        if bool(head_cfg.get("freeze_dav2_head", False)):
+            for p in self.head.dav2_head.parameters():
+                p.requires_grad = False
+
+    def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        _, _, h, w = pixel_values.shape
+        outputs = self.backbone(pixel_values=pixel_values)
+        patch_h = h // self.patch_size
+        patch_w = w // self.patch_size
+        return self.head(outputs.feature_maps, patch_h, patch_w, (h, w))
+
+    def parameter_summary(self) -> str:
+        total = sum(p.numel() for p in self.parameters())
+        trainable = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        pct = 100.0 * trainable / max(total, 1)
+        return f"Trainable params: {trainable:,} / {total:,} ({pct:.2f}%)"
+
+
+def build_model(cfg: Dict[str, Any]) -> nn.Module:
+    arch = str(cfg["model"].get("arch", "vit_dpt")).lower()
+    if arch == "depth_anything_v2":
+        return DepthAnythingV2LoRAModel(cfg)
     return ViTFineTuneModel(cfg)

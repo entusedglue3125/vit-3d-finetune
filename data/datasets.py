@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from glob import glob
 import json
+import math
 import os
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -40,6 +41,9 @@ class BaseRGBDDataset(Dataset, ABC):
         color_jitter: Optional[Dict[str, float]] = None,
         scale_range: Optional[Sequence[float]] = None,
         scale_prob: float = 0.7,
+        scale_log_uniform: bool = False,
+        return_pair: bool = False,
+        pair_max_gap: int = 2,
     ) -> None:
         super().__init__()
         self.root = root
@@ -56,6 +60,9 @@ class BaseRGBDDataset(Dataset, ABC):
             if 0.2 <= s_min <= s_max <= 2.0:
                 self.scale_range = (s_min, s_max)
         self.scale_prob = float(scale_prob)
+        self.scale_log_uniform = bool(scale_log_uniform)
+        self.return_pair = bool(return_pair) and self.augment
+        self.pair_max_gap = max(1, int(pair_max_gap))
         self.color_jitter = None
         if self.augment and isinstance(color_jitter, dict):
             b = float(color_jitter.get("brightness", 0.0))
@@ -70,6 +77,14 @@ class BaseRGBDDataset(Dataset, ABC):
             raise FileNotFoundError(
                 f"No samples found for scenes={self.scenes} under root={self.root!r}"
             )
+        # Map each scene to its sample index range for adjacent temporal pair sampling
+        self._scene_bounds: Dict[str, Tuple[int, int]] = {}
+        for i, smp in enumerate(self.samples):
+            sc = smp["scene"]
+            if sc not in self._scene_bounds:
+                self._scene_bounds[sc] = (i, i)
+            else:
+                self._scene_bounds[sc] = (self._scene_bounds[sc][0], i)
 
     @abstractmethod
     def _discover_samples(self) -> List[Dict[str, Any]]:
@@ -82,31 +97,13 @@ class BaseRGBDDataset(Dataset, ABC):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> Dict[str, Any]:
-        sample = self.samples[idx]
-        rgb_pil, depth_m, pose = self._load_frame(sample)
-
-        # Square crop (optional canonical pinhole scale zoom + random offset during training, else center)
-        w, h = rgb_pil.size
-        base_side = min(w, h)
-        scale = 1.0
-        if self.scale_range is not None and torch.rand(1).item() < self.scale_prob:
-            s_min, s_max = self.scale_range
-            scale = float(torch.empty(1).uniform_(s_min, s_max).item())
-        crop_side = max(32, int(round(base_side * scale)))
-        actual_scale = crop_side / float(base_side)
-
-        def _span_and_pad(dim_size: int) -> Tuple[int, int, int, int]:
-            if dim_size >= crop_side:
-                extra = dim_size - crop_side
-                off = int(torch.randint(0, extra + 1, (1,)).item()) if (self.random_crop and extra > 0) else extra // 2
-                return off, crop_side, 0, 0
-            extra = crop_side - dim_size
-            pad_a = int(torch.randint(0, extra + 1, (1,)).item()) if (self.random_crop and extra > 0) else extra // 2
-            return 0, dim_size, pad_a, extra - pad_a
-
-        left, take_w, pad_l, pad_r = _span_and_pad(w)
-        top, take_h, pad_t, pad_b = _span_and_pad(h)
+    def _transform_frame(
+        self,
+        rgb_pil: Image.Image,
+        depth_m: np.ndarray,
+        geom_params: Tuple[int, float, int, int, int, int, int, int, int, int, bool],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        crop_side, actual_scale, left, take_w, pad_l, pad_r, top, take_h, pad_t, pad_b, do_flip = geom_params
 
         if pad_l == 0 and pad_r == 0 and pad_t == 0 and pad_b == 0:
             rgb_crop = rgb_pil.crop((left, top, left + crop_side, top + crop_side))
@@ -128,12 +125,10 @@ class BaseRGBDDataset(Dataset, ABC):
             # Pinhole perspective invariance: zooming in by 1/s scales metric depth by s
             depth_resized = depth_resized * actual_scale
 
-        # Optional horizontal flip augmentation
-        if self.augment and torch.rand(1).item() < 0.5:
+        if do_flip:
             rgb_resized = TF.hflip(rgb_resized)
             depth_resized = np.ascontiguousarray(depth_resized[:, ::-1])
 
-        # Optional photometric jitter (RGB only; metric depth remains exact)
         if self.color_jitter is not None:
             rgb_resized = self.color_jitter(rgb_resized)
 
@@ -147,8 +142,42 @@ class BaseRGBDDataset(Dataset, ABC):
             & (depth_tensor <= self.max_depth)
         )
         depth_tensor = torch.where(valid_mask, depth_tensor, torch.zeros_like(depth_tensor))
+        return img_tensor, depth_tensor, valid_mask
 
-        return {
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        sample = self.samples[idx]
+        rgb_pil, depth_m, pose = self._load_frame(sample)
+
+        # Square crop (optional canonical pinhole scale zoom + random offset during training, else center)
+        w, h = rgb_pil.size
+        base_side = min(w, h)
+        scale = 1.0
+        if self.scale_range is not None and torch.rand(1).item() < self.scale_prob:
+            s_min, s_max = self.scale_range
+            if self.scale_log_uniform:
+                log_s = float(torch.empty(1).uniform_(math.log(s_min), math.log(s_max)).item())
+                scale = math.exp(log_s)
+            else:
+                scale = float(torch.empty(1).uniform_(s_min, s_max).item())
+        crop_side = max(32, int(round(base_side * scale)))
+        actual_scale = crop_side / float(base_side)
+
+        def _span_and_pad(dim_size: int) -> Tuple[int, int, int, int]:
+            if dim_size >= crop_side:
+                extra = dim_size - crop_side
+                off = int(torch.randint(0, extra + 1, (1,)).item()) if (self.random_crop and extra > 0) else extra // 2
+                return off, crop_side, 0, 0
+            extra = crop_side - dim_size
+            pad_a = int(torch.randint(0, extra + 1, (1,)).item()) if (self.random_crop and extra > 0) else extra // 2
+            return 0, dim_size, pad_a, extra - pad_a
+
+        left, take_w, pad_l, pad_r = _span_and_pad(w)
+        top, take_h, pad_t, pad_b = _span_and_pad(h)
+        do_flip = bool(self.augment and torch.rand(1).item() < 0.5)
+        geom_params = (crop_side, actual_scale, left, take_w, pad_l, pad_r, top, take_h, pad_t, pad_b, do_flip)
+
+        img_tensor, depth_tensor, valid_mask = self._transform_frame(rgb_pil, depth_m, geom_params)
+        out: Dict[str, Any] = {
             "pixel_values": img_tensor,
             "depth": depth_tensor,
             "valid_mask": valid_mask,
@@ -156,6 +185,18 @@ class BaseRGBDDataset(Dataset, ABC):
             "scene": sample["scene"],
             "frame_id": sample["frame_id"],
         }
+
+        if self.return_pair:
+            lo, hi = self._scene_bounds[sample["scene"]]
+            gap = int(torch.randint(1, self.pair_max_gap + 1, (1,)).item())
+            next_idx = idx + gap if (idx + gap) <= hi else max(lo, idx - gap)
+            rgb_next, depth_next, _ = self._load_frame(self.samples[next_idx])
+            px_next, d_next, m_next = self._transform_frame(rgb_next, depth_next, geom_params)
+            out["pixel_values_next"] = px_next
+            out["depth_next"] = d_next
+            out["valid_mask_next"] = m_next
+
+        return out
 
 
 class ReplicaDataset(BaseRGBDDataset):
@@ -271,6 +312,9 @@ def build_dataset(cfg: Dict[str, Any], split: str = "train") -> BaseRGBDDataset:
         color_jitter=aug_cfg.get("color_jitter"),
         scale_range=aug_cfg.get("scale_range"),
         scale_prob=float(aug_cfg.get("scale_prob", 0.7)),
+        scale_log_uniform=bool(aug_cfg.get("scale_log_uniform", False)),
+        return_pair=bool(cfg.get("training", {}).get("temporal_weight", 0.0) > 0.0 and split == "train"),
+        pair_max_gap=int(cfg.get("training", {}).get("temporal_max_gap", 2)),
     )
 
 

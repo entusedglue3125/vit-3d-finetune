@@ -11,4 +11,6 @@ mobile_cam_apk/.gradle/
 mobile_cam_apk/**/build/
 mobile_cam_apk/local.properties
 .impeccable/review/
-live_slam_outputs/session_*/
+live_slam_outputs/
+slam_outputs/
+thirdparty/pyslam/

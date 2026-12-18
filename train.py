@@ -20,7 +20,7 @@ from models.vit_model import build_model
 
 
 class DepthLoss(nn.Module):
-    """Masked L1 + Log-L1 + Scale-Invariant Log + Multi-scale Gradient loss for metric depth."""
+    """Masked L1 + Near-Weighted Log-L1 + Inverse-Depth + SI + Multi-scale Gradient loss."""
 
     def __init__(
         self,
@@ -30,6 +30,9 @@ class DepthLoss(nn.Module):
         grad_log_space: bool = False,
         l1_weight: float = 1.0,
         log_l1_weight: float = 0.0,
+        near_weight_alpha: float = 0.0,
+        near_weight_tau: float = 1.5,
+        inv_depth_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.si_weight = float(si_weight)
@@ -38,6 +41,9 @@ class DepthLoss(nn.Module):
         self.grad_log_space = bool(grad_log_space)
         self.l1_weight = float(l1_weight)
         self.log_l1_weight = float(log_l1_weight)
+        self.near_weight_alpha = float(near_weight_alpha)
+        self.near_weight_tau = max(0.1, float(near_weight_tau))
+        self.inv_depth_weight = float(inv_depth_weight)
 
     @staticmethod
     def _single_scale_grad(
@@ -63,22 +69,30 @@ class DepthLoss(nn.Module):
         if valid.sum() == 0:
             return pred.sum() * 0.0
 
-        p = pred[valid]
-        t = target[valid]
-        log_diff = torch.log(p.clamp_min(1e-4)) - torch.log(t.clamp_min(1e-4))
+        p = pred[valid].float().clamp_min(1e-4)
+        t = target[valid].float().clamp_min(1e-4)
+        log_diff = torch.log(p) - torch.log(t)
         si_loss = torch.sqrt((log_diff ** 2).mean() - 0.85 * (log_diff.mean() ** 2) + 1e-6)
 
         total = self.si_weight * si_loss
         if self.l1_weight > 0.0:
             total = total + self.l1_weight * F.l1_loss(p, t)
         if self.log_l1_weight > 0.0:
-            total = total + self.log_l1_weight * torch.abs(log_diff).mean()
+            if self.near_weight_alpha > 0.0:
+                w = 1.0 + self.near_weight_alpha * torch.exp(-t / self.near_weight_tau)
+                log_l1 = (w * torch.abs(log_diff)).sum() / w.sum().clamp_min(1e-6)
+            else:
+                log_l1 = torch.abs(log_diff).mean()
+            total = total + self.log_l1_weight * log_l1
+        if self.inv_depth_weight > 0.0:
+            inv_l1 = torch.abs((1.0 / p) - (1.0 / t)).mean()
+            total = total + self.inv_depth_weight * inv_l1
 
         # Edge-preserving gradient loss across 1..num_grad_scales resolutions
         m_f = valid.float()
-        gp = torch.log(pred.clamp_min(1e-4)) if self.grad_log_space else pred
-        gt = torch.log(target.clamp_min(1e-4)) if self.grad_log_space else target
-        grad_loss = pred.new_zeros(())
+        gp = torch.log(pred.float().clamp_min(1e-4)) if self.grad_log_space else pred.float()
+        gt = torch.log(target.float().clamp_min(1e-4)) if self.grad_log_space else target.float()
+        grad_loss = pred.new_zeros((), dtype=torch.float32)
         for scale in range(self.num_grad_scales):
             stride = 1 << scale
             grad_loss = grad_loss + self._single_scale_grad(
@@ -88,6 +102,43 @@ class DepthLoss(nn.Module):
             )
         grad_loss = grad_loss / max(self.num_grad_scales, 1)
         return total + self.grad_weight * grad_loss
+
+
+def compute_temporal_consistency_loss(
+    pred1: torch.Tensor,
+    gt1: torch.Tensor,
+    mask1: torch.Tensor,
+    pred2: torch.Tensor,
+    gt2: torch.Tensor,
+    mask2: torch.Tensor,
+    px1: torch.Tensor,
+    px2: torch.Tensor,
+) -> torch.Tensor:
+    """Suppress frame-to-frame global scale drift and local static flicker across adjacent frames."""
+    m1 = mask1.bool()
+    m2 = mask2.bool()
+    log_p1 = torch.log(pred1.float().clamp_min(1e-4))
+    log_g1 = torch.log(gt1.float().clamp_min(1e-4))
+    log_p2 = torch.log(pred2.float().clamp_min(1e-4))
+    log_g2 = torch.log(gt2.float().clamp_min(1e-4))
+
+    # 1. Per-sample global log-scale residual consistency: |(mean(log p2 - log g2)) - (mean(log p1 - log g1))|
+    m1_f = m1.float()
+    m2_f = m2.float()
+    res1 = ((log_p1 - log_g1) * m1_f).sum(dim=(1, 2, 3)) / m1_f.sum(dim=(1, 2, 3)).clamp_min(1.0)
+    res2 = ((log_p2 - log_g2) * m2_f).sum(dim=(1, 2, 3)) / m2_f.sum(dim=(1, 2, 3)).clamp_min(1.0)
+    has_both = (m1_f.sum(dim=(1, 2, 3)) > 16) & (m2_f.sum(dim=(1, 2, 3)) > 16)
+    scale_loss = torch.abs(res2 - res1)[has_both].mean() if has_both.any() else pred1.new_zeros((), dtype=torch.float32)
+
+    # 2. Photometric-gated co-visible pixel temporal consistency
+    both_m = (m1 & m2).float()
+    gt_static = (torch.abs(log_g2 - log_g1) < 0.08).float()
+    rgb_diff = torch.abs(px2.float() - px1.float()).mean(dim=1, keepdim=True)
+    w_static = both_m * gt_static * torch.exp(-((rgb_diff / 0.25) ** 2))
+    delta_pred = log_p2 - log_p1
+    delta_gt = log_g2 - log_g1
+    pixel_loss = (w_static * torch.abs(delta_pred - delta_gt)).sum() / w_static.sum().clamp_min(1.0)
+    return scale_loss + 0.5 * pixel_loss
 
 
 @torch.no_grad()
@@ -279,7 +330,12 @@ def main() -> None:
         grad_log_space=bool(tr_cfg.get("grad_log_space", False)),
         l1_weight=float(tr_cfg.get("l1_weight", 1.0)),
         log_l1_weight=float(tr_cfg.get("log_l1_weight", 0.0)),
+        near_weight_alpha=float(tr_cfg.get("near_weight_alpha", 0.0)),
+        near_weight_tau=float(tr_cfg.get("near_weight_tau", 1.5)),
+        inv_depth_weight=float(tr_cfg.get("inv_depth_weight", 0.0)),
     )
+    temporal_weight = float(tr_cfg.get("temporal_weight", 0.0))
+    save_latest = bool(tr_cfg.get("save_latest", True))
     head_lr = float(tr_cfg["lr"])
     backbone_lr = float(tr_cfg.get("backbone_lr", head_lr))
     backbone_params = [p for p in model.backbone.parameters() if p.requires_grad]
@@ -317,7 +373,12 @@ def main() -> None:
 
     start_epoch = 0
     best_delta1 = -1.0
+    init_ckpt_path = tr_cfg.get("init_checkpoint")
     resume_path = args.resume or tr_cfg.get("resume_from")
+    if init_ckpt_path and not resume_path and os.path.isfile(init_ckpt_path):
+        ckpt = torch.load(init_ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"], strict=True)
+        print(f"Warm-started model weights from {init_ckpt_path!r}")
     if resume_path and os.path.isfile(resume_path):
         ckpt = torch.load(resume_path, map_location=device)
         model.load_state_dict(ckpt["model_state_dict"])
@@ -348,7 +409,18 @@ def main() -> None:
 
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 pred = model(px)
-                loss = criterion(pred, depth, mask) / grad_accum
+                raw_loss = criterion(pred, depth, mask)
+                if temporal_weight > 0.0 and "pixel_values_next" in batch:
+                    px_n = batch["pixel_values_next"].to(device, non_blocking=True)
+                    depth_n = batch["depth_next"].to(device, non_blocking=True)
+                    mask_n = batch["valid_mask_next"].to(device, non_blocking=True)
+                    pred_n = model(px_n)
+                    loss_n = criterion(pred_n, depth_n, mask_n)
+                    t_loss = compute_temporal_consistency_loss(
+                        pred, depth, mask, pred_n, depth_n, mask_n, px, px_n
+                    )
+                    raw_loss = 0.5 * (raw_loss + loss_n) + temporal_weight * t_loss
+                loss = raw_loss / grad_accum
 
             scaler.scale(loss).backward()
             running_loss += loss.item() * grad_accum
@@ -391,15 +463,16 @@ def main() -> None:
                     cfg,
                 )
 
-        save_checkpoint(
-            os.path.join(out_dir, "latest.pt"),
-            model,
-            optimizer,
-            scheduler,
-            epoch,
-            best_delta1,
-            cfg,
-        )
+        if save_latest:
+            save_checkpoint(
+                os.path.join(out_dir, "latest.pt"),
+                model,
+                optimizer,
+                scheduler,
+                epoch,
+                best_delta1,
+                cfg,
+            )
 
     elapsed = time.time() - train_start_time
     peak_vram_mb = (
